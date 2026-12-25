@@ -544,6 +544,19 @@ impl State {
             .derivations
             .entry(drv_path.clone())
             .or_insert_with(|| DerivationRecord::new(system.clone()));
+        // greydient: a derivation whose last graph job failed starts over when the server
+        // dispatches it again (the scheduler's retry of a transient failure, or
+        // `gradient evaluation retry`). Without this the record replays its stale failure to
+        // every later job for the worker's lifetime. A group still running is left alone.
+        if matches!(record.status, DrvStatus::Failed { .. })
+            && record.group.map_or(true, |group| {
+                self.groups
+                    .get(&group)
+                    .is_some_and(|group| group.exited.is_some())
+            })
+        {
+            record.reset();
+        }
         if record.outputs.is_empty() {
             record.outputs = spec
                 .outputs
