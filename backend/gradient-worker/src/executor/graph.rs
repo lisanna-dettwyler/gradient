@@ -511,38 +511,44 @@ impl State {
             if discovered.drv_path.is_empty() {
                 continue;
             }
+            let drv_path = store_path(&discovered.drv_path);
             let previous = self
                 .discovered_by
-                .insert(discovered.drv_path.clone(), evaluation.to_owned());
+                .insert(drv_path.clone(), evaluation.to_owned());
             if previous.as_deref() != Some(evaluation) {
-                drvs.push(discovered.drv_path.clone());
+                drvs.push(drv_path.clone());
             }
             let record = self
                 .derivations
-                .entry(discovered.drv_path.clone())
+                .entry(drv_path)
                 .or_insert_with(|| DerivationRecord::new(discovered.architecture.clone()));
             record.system.clone_from(&discovered.architecture);
             record.outputs = discovered
                 .outputs
                 .iter()
-                .map(|output| (output.name.clone(), output.path.clone()))
+                .map(|output| (output.name.clone(), store_path(&output.path)))
                 .collect();
-            record.dependencies.clone_from(&discovered.dependencies);
+            record.dependencies = discovered
+                .dependencies
+                .iter()
+                .map(|dependency| store_path(dependency))
+                .collect();
         }
     }
 
     fn attach(&mut self, job: &BuildJob) -> (mpsc::UnboundedReceiver<MemberEvent>, AttachAction) {
         let spec = &job.build;
+        let drv_path = store_path(&spec.drv_path);
         let system = job.requirement.architecture.clone();
         let record = self
             .derivations
-            .entry(spec.drv_path.clone())
+            .entry(drv_path.clone())
             .or_insert_with(|| DerivationRecord::new(system.clone()));
         if record.outputs.is_empty() {
             record.outputs = spec
                 .outputs
                 .iter()
-                .map(|output| (output.name.clone(), output.path.clone()))
+                .map(|output| (output.name.clone(), store_path(&output.path)))
                 .collect();
         }
         let (subscriber, events) = mpsc::unbounded_channel();
@@ -552,9 +558,9 @@ impl State {
             return (events, AttachAction::None);
         }
         let system = record.system.clone();
-        let action = match self.discovered_by.get(&spec.drv_path).cloned() {
+        let action = match self.discovered_by.get(&drv_path).cloned() {
             Some(evaluation) => self.start_evaluation_group(&evaluation, &system),
-            None => self.queue_adhoc(spec, &system),
+            None => self.queue_adhoc(&drv_path, spec, &system),
         };
         (events, action)
     }
@@ -634,11 +640,11 @@ impl State {
         }
     }
 
-    fn queue_adhoc(&mut self, spec: &BuildSpec, system: &str) -> AttachAction {
+    fn queue_adhoc(&mut self, drv_path: &str, spec: &BuildSpec, system: &str) -> AttachAction {
         let batch = self.adhoc.entry(system.to_owned()).or_default();
         let opened = batch.members.is_empty();
-        if !batch.members.contains(&spec.drv_path) {
-            batch.members.push(spec.drv_path.clone());
+        if !batch.members.iter().any(|member| member == drv_path) {
+            batch.members.push(drv_path.to_owned());
         }
         if let Some(drv_bytes) = &spec.drv_bytes {
             batch.inline_drvs.push(InlineDrvFile {
@@ -1371,6 +1377,17 @@ where
 // nix invocations
 // ---------------------------------------------------------------------------------------------
 
+/// The server names derivations and outputs by their `hash-name` alone; the manager, the nix
+/// log and the aggregate derivation work with full store paths. Empty stays empty (an output
+/// without a known path).
+fn store_path(hash_name: &str) -> String {
+    if hash_name.is_empty() {
+        String::new()
+    } else {
+        nix_store_path(hash_name)
+    }
+}
+
 /// The Nix expression of the aggregate derivation: an input-addressed derivation whose inputs are
 /// the group's roots. `nix eval` writes it into the worker's store and prints its path.
 pub(crate) fn aggregate_expression(name: &str, system: &str, roots: &[GroupRoot]) -> String {
@@ -1964,6 +1981,39 @@ mod tests {
 
         let (_events, action) = state.attach(&build_job(A, A_OUT));
         assert_eq!(action, AttachAction::None);
+    }
+
+    #[test]
+    fn bare_server_names_are_keyed_by_their_full_store_paths() {
+        // The server sends `hash-name` strings; every record, root and dependency must carry
+        // the full store path the aggregate derivation and the nix log use.
+        let bare = |path: &str| path.trim_start_matches("/nix/store/").to_owned();
+        let mut state = State::default();
+        state.record_discovered(
+            "eval-1",
+            &[
+                discovered(&bare(A), &bare(A_OUT), &[&bare(B)]),
+                discovered(&bare(B), &bare(B_OUT), &[]),
+            ],
+        );
+        assert_eq!(state.derivations[A].dependencies, vec![B.to_owned()]);
+        assert_eq!(state.derivations[A].outputs, vec![("out".to_owned(), A_OUT.to_owned())]);
+        assert!(!state.derivations.contains_key(bare(A).as_str()));
+
+        let (_events, action) = state.attach(&build_job(&bare(B), &bare(B_OUT)));
+        let AttachAction::StartGroup { roots, .. } = action else {
+            panic!("{action:?}");
+        };
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].drv_path, A);
+        assert!(aggregate_expression("g", "x86_64-linux", &roots).contains(&format!("\"{A}\"")));
+
+        let (_events, action) = state.attach(&build_job(&bare(C), &bare(C_OUT)));
+        let AttachAction::OpenAdhocWindow { .. } = action else {
+            panic!("{action:?}");
+        };
+        assert_eq!(state.adhoc["x86_64-linux"].members, vec![C.to_owned()]);
+        assert_eq!(state.derivations[C].outputs, vec![("out".to_owned(), C_OUT.to_owned())]);
     }
 
     #[test]
