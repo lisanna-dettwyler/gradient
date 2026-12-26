@@ -738,6 +738,16 @@ impl State {
             {
                 return copies;
             }
+            GraphEvent::Failed {
+                drv_path, message, ..
+            } if self.is_aggregate(group, drv_path) => {
+                /* The aggregate failing is the group failing: its text is what the members
+                 * that never started are reported with. */
+                if let Some(record) = self.groups.get_mut(&group) {
+                    push_error(&mut record.errors, message.clone());
+                }
+                return copies;
+            }
             _ => {}
         }
         match event {
@@ -1426,7 +1436,7 @@ pub(crate) fn aggregate_expression(name: &str, system: &str, roots: &[GroupRoot]
         .join(" ");
     format!(
         "(derivation {{ name = {name}; system = {system}; builder = \"/bin/sh\"; \
-         args = [ \"-c\" \"mkdir -p $out\" ]; preferLocalBuild = false; allowSubstitutes = false; \
+         args = [ \"-c\" \": > $out\" ]; preferLocalBuild = false; allowSubstitutes = false; \
          inputs = builtins.appendContext {paths} {{ {context} }}; }}).drvPath",
         name = nix_string(name),
         system = nix_string(system),
@@ -1456,15 +1466,28 @@ async fn write_aggregate(
     system: &str,
     roots: &[GroupRoot],
 ) -> Result<String> {
+    /* `--expr` would put the whole expression on the command line, which exceeds ARG_MAX
+     * for a group with thousands of roots; a temporary file carries it instead. */
+    let expression = aggregate_expression(name, system, roots);
+    let file = tokio::task::spawn_blocking(move || -> Result<tempfile::NamedTempFile> {
+        let mut file = tempfile::Builder::new()
+            .prefix("greydient-aggregate-")
+            .suffix(".nix")
+            .tempfile()?;
+        std::io::Write::write_all(&mut file, expression.as_bytes())?;
+        Ok(file)
+    })
+    .await
+    .context("writing the aggregate expression")??;
     let output = Command::new(&settings.nix_bin)
         .args([
             "--extra-experimental-features",
             "nix-command",
             "eval",
             "--raw",
-            "--expr",
-            &aggregate_expression(name, system, roots),
+            "--file",
         ])
+        .arg(file.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2114,7 +2137,7 @@ mod tests {
         assert!(expression.contains(&format!("\"{B}\" = {{ outputs = [ \"out\" ]; }};")));
         assert!(expression.contains(&format!("builtins.appendContext \"{A} {B}\"")));
         assert!(expression.ends_with(".drvPath"));
-        assert!(expression.contains("args = [ \"-c\" \"mkdir -p $out\" ]"));
+        assert!(expression.contains("args = [ \"-c\" \": > $out\" ]"));
     }
 
     #[test]
