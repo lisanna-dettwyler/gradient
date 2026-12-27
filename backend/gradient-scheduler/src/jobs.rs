@@ -1650,7 +1650,9 @@ impl JobTracker {
     ) -> Option<Assignment> {
         if let Some(job_id) = ranked.first_job_id.take() {
             let sc = ranked.take_scored_candidate(&job_id)?;
-            return self.assign_candidate(ranked, &job_id, &sc, caps, local_store);
+            if self.still_fits(&job_id, caps) {
+                return self.assign_candidate(ranked, &job_id, &sc, caps, local_store);
+            }
         }
         let shares = self.project_work_shares(policy, instance);
         loop {
@@ -1665,6 +1667,9 @@ impl JobTracker {
             let Some(job) = self.pending.get(&job_id) else {
                 continue;
             };
+            if !job_eligible_for_caps(job, caps) {
+                continue;
+            }
             let worker_now = self.beside_waiting_build(
                 &ranked.worker_id,
                 WorkerContext {
@@ -1693,6 +1698,14 @@ impl JobTracker {
                 );
             }
         }
+    }
+
+    /// The caps are the worker's current ones: an earlier pick of the same fill pass holds its
+    /// guest size and devices, which the ranking did not see.
+    fn still_fits(&self, job_id: &str, caps: Option<&WorkerCaps>) -> bool {
+        self.pending
+            .get(job_id)
+            .is_some_and(|job| job_eligible_for_caps(job, caps))
     }
 
     fn assign_candidate(

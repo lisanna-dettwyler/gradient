@@ -55,14 +55,20 @@ static PROGRAM_EXITED_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Attempts a full worker turned away (no guest budget, devices taken) are closed as lost but do
+/// not count toward the losses that fail the job: the worker was over-offered, the job is fine.
 static LOSSES_IN_A_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
     let lost = i16::from(AttemptEndReason::Lost);
+    let budget = gradient_wire::types::NO_GUEST_BUDGET;
+    let devices = gradient_wire::types::DEVICES_NO_LONGER_FREE;
     format!(
         "SELECT count(*) AS losses, \
          CASE WHEN count(a.message) = count(*) AND min(a.message) = max(a.message) \
               THEN min(a.message) END AS shared_loss_failure_text \
          FROM exec_job_attempt a \
          WHERE a.exec_job = $1 AND a.end_reason = {lost} \
+         AND strpos(COALESCE(a.message, ''), '{budget}') = 0 \
+         AND strpos(COALESCE(a.message, ''), '{devices}') = 0 \
          AND a.number > (SELECT j.attempts_before_run FROM exec_job j WHERE j.id = $1) \
          AND a.number > COALESCE((SELECT max(b.number) FROM exec_job_attempt b \
               WHERE b.exec_job = $1 AND b.end_reason <> {lost}), 0)"
@@ -414,6 +420,17 @@ pub(super) mod tests {
     use super::*;
     use gradient_fixtures::database::TestDatabase;
     use gradient_types::EvaluationId;
+
+    #[test]
+    fn a_worker_that_was_full_is_not_a_lost_worker() {
+        let sql = LOSSES_IN_A_ROW_SQL.as_str();
+        for text in [
+            gradient_wire::types::NO_GUEST_BUDGET,
+            gradient_wire::types::DEVICES_NO_LONGER_FREE,
+        ] {
+            assert!(sql.contains(&format!("'{text}') = 0")), "{sql}");
+        }
+    }
 
     pub(in crate::exec_jobs) async fn two_queued_jobs() -> (TestDatabase, ExecJobId, ExecJobId) {
         let db = gradient_fixtures::shape::shape()

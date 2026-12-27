@@ -343,9 +343,32 @@ impl WorkerPool {
         }
     }
 
-    pub fn update_exec_inventory(&mut self, id: &str, exec: Option<ExecInventory>) {
+    /// Replaces the exec inventory with the worker's report. True when the report lifted a full
+    /// mark, so the caller can offer the worker jobs again.
+    pub fn update_exec_inventory(&mut self, id: &str, exec: Option<ExecInventory>) -> bool {
+        match self.workers.get_mut(id) {
+            Some(slot) => {
+                let shared = slot.shared_mut();
+                shared.exec = exec;
+                std::mem::replace(&mut shared.exec_full, false)
+            }
+            None => false,
+        }
+    }
+
+    /// The worker turned an exec job away because the budget or devices it reported were already
+    /// spent. It is offered no exec job until it reports again or one of its jobs ends.
+    pub fn mark_exec_full(&mut self, id: &str) {
         if let Some(slot) = self.workers.get_mut(id) {
-            slot.shared_mut().exec = exec;
+            slot.shared_mut().exec_full = true;
+        }
+    }
+
+    /// An exec job ended on the worker. True when that lifted a full mark.
+    pub fn clear_exec_full(&mut self, id: &str) -> bool {
+        match self.workers.get_mut(id) {
+            Some(slot) => std::mem::replace(&mut slot.shared_mut().exec_full, false),
+            None => false,
         }
     }
 
@@ -2410,6 +2433,37 @@ mod tests {
         };
         assert!(!worker.fits_exec(&third, DeviceCount::Free, ProjectId::nil()));
         assert!(worker.fits_exec(&third, DeviceCount::Total, ProjectId::nil()));
+    }
+
+    #[test]
+    fn a_worker_that_turned_a_job_away_is_full_until_its_next_inventory() {
+        use gradient_wire::types::ExecInventory;
+        let mut pool = WorkerPool::new();
+        pool.register("w1".into(), caps(), ProjectAccess::AllProjects, port().0);
+        pool.update_exec_inventory("w1", Some(ExecInventory::default()));
+        pool.set_job_limit("w1", &JobKind::Exec, 4);
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Exec), 4);
+
+        pool.mark_exec_full("w1");
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Exec), 0);
+        assert!(!pool.has_capacity("w1", &JobKind::Exec));
+        pool.release_job("w1", "exec:1");
+        assert_eq!(
+            pool.remaining_capacity("w1", &JobKind::Exec),
+            0,
+            "releasing the job it turned away is not a report"
+        );
+
+        assert!(pool.clear_exec_full("w1"), "a job ending there lifts the mark");
+        assert!(!pool.clear_exec_full("w1"));
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Exec), 4);
+        pool.mark_exec_full("w1");
+        assert!(
+            pool.update_exec_inventory("w1", Some(ExecInventory::default())),
+            "a report lifts the mark"
+        );
+        assert!(!pool.update_exec_inventory("w1", Some(ExecInventory::default())));
+        assert_eq!(pool.remaining_capacity("w1", &JobKind::Exec), 4);
     }
 
     #[test]

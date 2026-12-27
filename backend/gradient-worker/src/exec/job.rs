@@ -849,7 +849,7 @@ impl ExecRun<'_> {
         let requests = device_requests(&self.job.requirement.devices);
         vm.devices
             .reserve(&requests)
-            .ok_or_else(|| BuildError::transient(anyhow!("devices no longer free")).into())
+            .ok_or_else(|| BuildError::transient(anyhow!(gradient_wire::types::DEVICES_NO_LONGER_FREE)).into())
     }
 
     fn lease_address(&self, vm: &VmHostResources) -> Result<Option<AddressLease>, BuildError> {

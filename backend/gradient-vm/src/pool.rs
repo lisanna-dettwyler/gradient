@@ -30,7 +30,7 @@ use crate::state::{GuestId, GuestState, read_states};
 use crate::unit::GuestUnits;
 use crate::vm_states::VmStates;
 
-pub const NO_GUEST_BUDGET: &str = "the worker has no guest budget left for this job";
+pub use gradient_wire::types::NO_GUEST_BUDGET;
 const GUEST_POOL_STOPPED: &str = "the guest pool stopped";
 
 const FIRST_CID: u32 = 3;

@@ -22,7 +22,7 @@ use gradient_graph::{
     SubstituteLog, Transition,
 };
 use gradient_types::*;
-use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput};
+use gradient_wire::types::{BuildFailureKind, BuildMetrics, BuildOutput, is_worker_full_rejection};
 
 use crate::Scheduler;
 use crate::actor::SchedulerMsg;
@@ -263,6 +263,12 @@ impl Scheduler {
             warn!(%job_id, "job_completed for unknown job");
             return Ok(());
         };
+        if matches!(job, PendingJob::Exec(_)) {
+            self.cast(SchedulerMsg::ExecWorkerFreed {
+                worker: worker_id.to_owned(),
+            })
+            .await?;
+        }
         if self.cluster.book.attempt_of(job_id).await.is_some()
             && !crate::jobs::is_fetch_only_job(&job)
         {
@@ -400,6 +406,14 @@ impl Scheduler {
         missing_paths: &[String],
         metrics: Option<BuildMetrics>,
     ) -> Result<()> {
+        let worker_full = kind == BuildFailureKind::Transient && is_worker_full_rejection(error);
+        if worker_full {
+            // Before the release: a fill that the release triggers must already see the mark.
+            self.cast(SchedulerMsg::ExecWorkerFull {
+                worker: worker_id.to_owned(),
+            })
+            .await?;
+        }
         let worker = worker_id.to_owned();
         let released = self
             .call(|reply| SchedulerMsg::Release {
@@ -412,6 +426,12 @@ impl Scheduler {
             warn!(%job_id, "job_failed for unknown job");
             return Ok(());
         };
+        if matches!(job, PendingJob::Exec(_)) && !worker_full {
+            self.cast(SchedulerMsg::ExecWorkerFreed {
+                worker: worker_id.to_owned(),
+            })
+            .await?;
+        }
         let out_of_memory = metrics.as_ref().is_some_and(|metrics| metrics.oom_killed);
         if kind == BuildFailureKind::Transient && !out_of_memory {
             self.cast(SchedulerMsg::RecordFailedWorker {

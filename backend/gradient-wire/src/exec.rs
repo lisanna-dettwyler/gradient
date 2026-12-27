@@ -523,9 +523,37 @@ impl From<ExecInventory> for ExecOffer {
     }
 }
 
+/// The failure text of a worker that accepted an exec job and then found the guest budget it had
+/// reported already spent by the jobs it accepted before.
+pub const NO_GUEST_BUDGET: &str = "the worker has no guest budget left for this job";
+/// The failure text of a worker whose requested devices were taken between the offer and the seat.
+pub const DEVICES_NO_LONGER_FREE: &str = "devices no longer free";
+
+/// A rejection that says the worker is full, not that the job is broken: the scheduler offers that
+/// worker no exec job until its next inventory report or a job ends there, and the attempt does not
+/// count as a lost worker.
+pub fn is_worker_full_rejection(message: &str) -> bool {
+    message.contains(NO_GUEST_BUDGET) || message.contains(DEVICES_NO_LONGER_FREE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_worker_is_told_apart_from_a_broken_job() {
+        assert!(is_worker_full_rejection(NO_GUEST_BUDGET));
+        assert!(is_worker_full_rejection(&format!(
+            "seat failed: {DEVICES_NO_LONGER_FREE}"
+        )));
+        assert!(!is_worker_full_rejection("program exited with code 1"));
+        for text in [NO_GUEST_BUDGET, DEVICES_NO_LONGER_FREE] {
+            assert!(
+                !text.contains('\'') && !text.contains('\\'),
+                "{text} is embedded in a SQL literal"
+            );
+        }
+    }
 
     #[test]
     fn a_phase_with_a_name_or_payload_above_the_limit_is_refused() {

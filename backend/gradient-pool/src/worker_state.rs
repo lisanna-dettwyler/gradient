@@ -133,6 +133,9 @@ pub struct WorkerShared {
     pub endpoint: Option<String>,
     pub build_cores: Option<u32>,
     pub exec: Option<ExecInventory>,
+    /// Set when the worker turned an exec job away for want of guest budget or devices: its last
+    /// inventory overstated what it can seat, so no exec job is offered until the next one.
+    pub exec_full: bool,
     pub cpu_usage_pct: Option<f32>,
     pub assigned_cpu_build_jobs_at_report: u32,
     pub ram_free_mb: Option<u64>,
@@ -328,6 +331,7 @@ impl TypedWorker<Active> {
                 endpoint: None,
                 build_cores: None,
                 exec: None,
+                exec_full: false,
                 cpu_usage_pct: None,
                 assigned_cpu_build_jobs_at_report: 0,
                 ram_free_mb: None,
@@ -364,7 +368,7 @@ impl TypedWorker<Active> {
                     .min(self.max_concurrent_builds)
                     .saturating_sub(self.build_jobs()),
                 JobKind::Flake => limit.saturating_sub(self.count_jobs_of_kind(kind)),
-                JobKind::Exec if self.exec.is_none() => 0,
+                JobKind::Exec if self.exec.is_none() || self.exec_full => 0,
                 JobKind::Exec => limit.saturating_sub(self.count_jobs_of_kind(kind)),
             };
         }
@@ -377,7 +381,7 @@ impl TypedWorker<Active> {
         match kind {
             JobKind::Build => u32::from(self.build_jobs() < self.max_concurrent_builds),
             JobKind::Flake => 1,
-            JobKind::Exec => u32::from(self.exec.is_some()),
+            JobKind::Exec => u32::from(self.exec.is_some() && !self.exec_full),
         }
     }
 

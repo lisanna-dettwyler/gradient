@@ -376,6 +376,15 @@ pub enum SchedulerMsg {
         worker: String,
         job_id: String,
     },
+    /// The worker turned an exec job away because the budget or devices it reported were already
+    /// spent: it is offered no exec job until its next inventory report or a job ends there.
+    ExecWorkerFull {
+        worker: String,
+    },
+    /// An exec job ended on the worker, so a full mark no longer holds.
+    ExecWorkerFreed {
+        worker: String,
+    },
     ReturnUnclaimedAssignment {
         worker: String,
         job_id: String,
@@ -691,6 +700,8 @@ impl SchedulerMsg {
             Self::ReturnMember { .. } => "ReturnMember",
             Self::Rejected { .. } => "Rejected",
             Self::RecordFailedWorker { .. } => "RecordFailedWorker",
+            Self::ExecWorkerFull { .. } => "ExecWorkerFull",
+            Self::ExecWorkerFreed { .. } => "ExecWorkerFreed",
             Self::ReturnUnclaimedAssignment { .. } => "ReturnUnclaimedAssignment",
             Self::Release { .. } => "Release",
             Self::JobFinished { .. } => "JobFinished",
@@ -1044,6 +1055,13 @@ impl SchedulerCore {
         }
         self.tracker.set_end_reported(job_id);
         self.release_job(worker, job_id);
+        if self
+            .tracker
+            .active_job(job_id)
+            .is_some_and(|job| matches!(job, PendingJob::Exec(_)))
+        {
+            self.pool.clear_exec_full(worker);
+        }
         let finished_build = self
             .tracker
             .active_job(job_id)
@@ -2748,8 +2766,9 @@ impl CoreActor {
                 {
                     core.request_one_worker_fill(&worker);
                 }
-                if metrics.exec.is_some() {
-                    core.pool.update_exec_inventory(&worker, metrics.exec);
+                if metrics.exec.is_some() && core.pool.update_exec_inventory(&worker, metrics.exec)
+                {
+                    core.request_one_worker_fill(&worker);
                 }
                 let _ = reply.send(());
             }
@@ -2910,6 +2929,14 @@ impl CoreActor {
             SchedulerMsg::RecordFailedWorker { worker, job_id } => {
                 core.tracker
                     .record_rejection(&worker, &job_id, Instant::now());
+            }
+            SchedulerMsg::ExecWorkerFull { worker } => {
+                core.pool.mark_exec_full(&worker);
+            }
+            SchedulerMsg::ExecWorkerFreed { worker } => {
+                if core.pool.clear_exec_full(&worker) {
+                    core.request_one_worker_fill(&worker);
+                }
             }
             SchedulerMsg::ReturnUnclaimedAssignment {
                 worker,
@@ -4512,6 +4539,78 @@ mod tests {
         fill(&mut core);
 
         assert_eq!(received(&mut assignments).len(), 2);
+    }
+
+    fn exec_worker_with_a_memory_budget(core: &mut SchedulerCore, memory_mb: u64) {
+        use gradient_types::exec::ExecDefaults;
+        use gradient_wire::types::{GuestCapacity, ResourceAmount};
+        let caps = crate::test_jobs::exec_caps(crate::test_jobs::allow_all(), ExecDefaults::default());
+        core.pool
+            .replace_worker_authorization("w1", ProjectAccess::AllProjects, caps.capabilities);
+        let plenty = ResourceAmount {
+            total: 1_000_000,
+            free: 1_000_000,
+        };
+        let mut inventory = caps.exec.expect("exec caps carry an inventory");
+        inventory.guest_capacity = GuestCapacity {
+            cpus: plenty,
+            memory_mb: ResourceAmount {
+                total: memory_mb,
+                free: memory_mb,
+            },
+            disk_mb: plenty,
+        };
+        core.pool.update_exec_inventory("w1", Some(inventory));
+    }
+
+    fn pending_exec_of_memory(core: &mut SchedulerCore, memory_mb: u64) {
+        use gradient_types::exec::ExecSpec;
+        use gradient_wire::types::GuestSize;
+        let job = crate::test_jobs::exec_job(ExecSpec {
+            guest: GuestSize {
+                memory_mb,
+                ..GuestSize::default_request()
+            },
+            ..ExecSpec::default()
+        });
+        let job = PendingJob::Exec(Box::new(job));
+        core.tracker.add_pending(job.job_key(), job);
+    }
+
+    #[test]
+    fn a_pick_that_takes_the_guest_budget_blocks_the_next_pick_of_the_pass() {
+        let mut core = core_with_a_128_gb_worker();
+        exec_worker_with_a_memory_budget(&mut core, 1000);
+        let mut assignments = assignment_channel(&mut core, "w1");
+        pending_exec_of_memory(&mut core, 600);
+        pending_exec_of_memory(&mut core, 600);
+
+        fill(&mut core);
+
+        assert_eq!(
+            received(&mut assignments).len(),
+            1,
+            "the second job no longer fits the budget the first pick holds"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_turned_a_job_away_gets_no_exec_job_until_it_reports_again() {
+        let mut core = core_with_a_128_gb_worker();
+        exec_worker_with_a_memory_budget(&mut core, 1000);
+        let mut assignments = assignment_channel(&mut core, "w1");
+        pending_exec_of_memory(&mut core, 600);
+        core.pool.mark_exec_full("w1");
+
+        fill(&mut core);
+        assert!(
+            received(&mut assignments).is_empty(),
+            "a full worker is offered nothing"
+        );
+
+        exec_worker_with_a_memory_budget(&mut core, 1000);
+        fill(&mut core);
+        assert_eq!(received(&mut assignments).len(), 1);
     }
 
     #[test]
