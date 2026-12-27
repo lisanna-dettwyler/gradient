@@ -434,6 +434,9 @@ struct GroupRecord {
     members: Vec<String>,
     /// The aggregate derivation of the group; its own events are noise.
     aggregate: Option<String>,
+    /// The node the graph job runs on, named by the aggregate's build activity. Members the
+    /// node's own nix realises carry no host of their own; their outputs are copied from here.
+    node: Option<String>,
     errors: Vec<String>,
     exited: Option<(GroupExit, Instant)>,
 }
@@ -591,6 +594,7 @@ impl State {
             GroupRecord {
                 members,
                 aggregate: None,
+                node: None,
                 errors: Vec::new(),
                 exited: None,
             },
@@ -719,13 +723,28 @@ impl State {
             .is_some_and(|record| record.aggregate.as_deref() == Some(drv_path))
     }
 
+    /// The node the group's graph job runs on, once the aggregate's build activity named it.
+    fn group_node(&self, group: GroupId) -> Option<String> {
+        self.groups
+            .get(&group)
+            .and_then(|record| record.node.clone())
+    }
+
     /// Applies a stderr event; the returned copy-backs are for the caller to run.
     fn apply(&mut self, group: GroupId, event: GraphEvent) -> Vec<CopyBack> {
         let mut copies = Vec::new();
         match &event {
-            GraphEvent::Started { drv_path, .. }
-            | GraphEvent::Log { drv_path, .. }
-            | GraphEvent::Stopped { drv_path }
+            GraphEvent::Started { drv_path, host } if self.is_aggregate(group, drv_path) => {
+                /* `building '<aggregate>' on '<node> (job <id>)'`: the only place the node of
+                 * the graph job is named. */
+                if let Some(node) = host.as_deref().and_then(node_of_aggregate_host)
+                    && let Some(record) = self.groups.get_mut(&group)
+                {
+                    record.node = Some(node);
+                }
+                return copies;
+            }
+            GraphEvent::Log { drv_path, .. } | GraphEvent::Stopped { drv_path }
                 if self.is_aggregate(group, drv_path) =>
             {
                 return copies;
@@ -742,6 +761,7 @@ impl State {
             }
             _ => {}
         }
+        let node = self.group_node(group);
         match event {
             GraphEvent::Started { drv_path, host } => {
                 let system = self
@@ -760,6 +780,8 @@ impl State {
                 }
                 if matches!(record.status, DrvStatus::Pending) {
                     record.status = DrvStatus::Building;
+                    /* No host of its own: the node's nix realised it inside the graph job. */
+                    let host = host.or_else(|| node.clone());
                     record.host.clone_from(&host);
                     record.notify(MemberEvent::Started { host });
                 }
@@ -782,7 +804,7 @@ impl State {
                             record.status = DrvStatus::Copying;
                             copies.push(CopyBack {
                                 drv_path,
-                                host: record.host.clone(),
+                                host: record.host.clone().or_else(|| node.clone()),
                                 substituted: false,
                             });
                         }
@@ -835,6 +857,7 @@ impl State {
         };
         record.exited = Some((exit.clone(), now));
         let members = record.members.clone();
+        let node = record.node.clone();
         let first_error = record.errors.first().cloned();
         let mut copies = Vec::new();
         for member in members {
@@ -847,7 +870,7 @@ impl State {
                     record.status = DrvStatus::Copying;
                     copies.push(CopyBack {
                         drv_path: member,
-                        host: None,
+                        host: node.clone(),
                         substituted: true,
                     });
                 }
@@ -1519,6 +1542,12 @@ pub(crate) fn graph_args(settings: &NshSettings, aggregate: &str) -> Vec<String>
     args
 }
 
+/// `<node> (job <id>)` of the aggregate's build activity, or a bare host, -> `<node>`.
+fn node_of_aggregate_host(host: &str) -> Option<String> {
+    let node = host.split(" (job ").next().unwrap_or(host).trim();
+    (!node.is_empty()).then(|| node.to_owned())
+}
+
 /// The store to copy a node's outputs from: the node over `ssh-ng://`, unless the activity named
 /// a store URI already.
 fn copy_source(host: &str, ssh_user: &str) -> String {
@@ -1932,6 +1961,81 @@ mod tests {
         assert_eq!(copies[0].host.as_deref(), Some("node-9"));
         assert!(!copies[0].substituted);
         assert_eq!(state.derivations[A].status, DrvStatus::Copying);
+    }
+
+    #[test]
+    fn a_member_without_a_host_of_its_own_is_copied_from_the_graph_jobs_node() {
+        let mut state = State::default();
+        let group = state.new_group(vec![A.to_owned(), B.to_owned()]);
+        state.derivations.insert(A.to_owned(), record(A_OUT, group));
+        state.derivations.insert(B.to_owned(), record(B_OUT, group));
+        state.set_aggregate(group, C.to_owned());
+        let none = state.apply(
+            group,
+            GraphEvent::Started {
+                drv_path: C.to_owned(),
+                host: Some("node-3 (job 42)".to_owned()),
+            },
+        );
+        state.apply(
+            group,
+            GraphEvent::Started {
+                drv_path: A.to_owned(),
+                host: None,
+            },
+        );
+
+        let stopped = state.apply(
+            group,
+            GraphEvent::Stopped {
+                drv_path: A.to_owned(),
+            },
+        );
+        let never_started = state.group_exited(group, GroupExit::Success, Instant::now());
+
+        assert!(none.is_empty());
+        assert_eq!(state.derivations[A].host.as_deref(), Some("node-3"));
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].host.as_deref(), Some("node-3"));
+        assert!(!stopped[0].substituted);
+        assert_eq!(never_started.len(), 1);
+        assert_eq!(never_started[0].drv_path, B);
+        assert_eq!(never_started[0].host.as_deref(), Some("node-3"));
+        assert!(never_started[0].substituted);
+    }
+
+    #[test]
+    fn a_member_with_a_host_of_its_own_keeps_it() {
+        let mut state = State::default();
+        let group = state.new_group(vec![A.to_owned()]);
+        state.derivations.insert(A.to_owned(), record(A_OUT, group));
+        state.set_aggregate(group, C.to_owned());
+        state.apply(
+            group,
+            GraphEvent::Started {
+                drv_path: C.to_owned(),
+                host: Some("node-3 (job 42)".to_owned()),
+            },
+        );
+        state.apply(
+            group,
+            GraphEvent::Started {
+                drv_path: A.to_owned(),
+                host: Some("node-9".to_owned()),
+            },
+        );
+
+        let copies = state.apply(
+            group,
+            GraphEvent::Stopped {
+                drv_path: A.to_owned(),
+            },
+        );
+
+        assert_eq!(copies[0].host.as_deref(), Some("node-9"));
+        assert_eq!(node_of_aggregate_host("node-3 (job 42)").as_deref(), Some("node-3"));
+        assert_eq!(node_of_aggregate_host("node-3").as_deref(), Some("node-3"));
+        assert_eq!(node_of_aggregate_host("  "), None);
     }
 
     #[test]
