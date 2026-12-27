@@ -552,7 +552,7 @@ impl State {
             && record.group.map_or(true, |group| {
                 self.groups
                     .get(&group)
-                    .is_some_and(|group| group.exited.is_some())
+                    .map_or(true, |group| group.exited.is_some())
             })
         {
             record.reset();
