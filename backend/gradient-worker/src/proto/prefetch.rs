@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures::stream::{FuturesUnordered, StreamExt as _};
-use gradient_wire::messages::{CachedPath, CompressedNar, QueryMode};
+use gradient_wire::messages::{CACHE_QUERY_MAX_PATHS, CachedPath, CompressedNar, QueryMode};
 use gradient_wire::types::{JobPhase, UrlWithSecretQuery};
 use gradient_wire::{
     CachedPathInfo, MAX_NAR_SIZE_IN_MULTI_NAR, MAX_PROTO_BATCH_BYTES, chunk_by_encoded_size,
@@ -330,17 +330,24 @@ impl<'a> InputPrefetcher<'a> {
         &mut self,
         missing: Vec<String>,
     ) -> Result<(Vec<CachedPath>, Vec<CachedPath>)> {
-        let cached_entries = self
-            .updater
-            .query_cache(missing.clone(), QueryMode::Pull)
-            .await
-            .with_context(|| {
-                format!(
-                    "CacheQuery Pull for {} missing inputs of {}",
-                    missing.len(),
-                    self.label
-                )
-            })?;
+        // The server answers at most CACHE_QUERY_MAX_PATHS per query; a wide closure level
+        // goes out in pieces.
+        let mut cached_entries = Vec::with_capacity(missing.len());
+        for chunk in missing.chunks(CACHE_QUERY_MAX_PATHS) {
+            cached_entries.extend(
+                self.updater
+                    .query_cache(chunk.to_vec(), QueryMode::Pull)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "CacheQuery Pull for {} of {} missing inputs of {}",
+                            chunk.len(),
+                            missing.len(),
+                            self.label
+                        )
+                    })?,
+            );
+        }
 
         let Classified {
             by_url,

@@ -344,6 +344,9 @@ pub struct JobExecutor {
     pub(crate) binpath_ssh: String,
     pub(crate) log_limits: crate::executor::log_limit::LogRateLimits,
     pub(crate) graph: GraphManager,
+    /// One closure pull at a time: the build jobs of one evaluation share most of their closure,
+    /// and the first pull brings it for all of them.
+    drv_pulls: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "exec")]
     pub(crate) exec: Option<Arc<ExecHost>>,
 }
@@ -359,6 +362,7 @@ impl JobExecutor {
         let store = Arc::new(store);
         Self {
             graph: GraphManager::new(nsh, Arc::clone(&store)),
+            drv_pulls: Arc::default(),
             store,
             evaluator: Arc::new(evaluator),
             binpath_ssh,
@@ -819,6 +823,7 @@ impl JobExecutor {
         use crate::executor::log_limit::{Admission, LogRateLimiter};
 
         let build = &job.build;
+        self.ensure_derivation_file(job, updater).await?;
         let mut attachment = self.graph.attach(job);
         let mut limiter = LogRateLimiter::from(self.log_limits);
         let started = Instant::now();
@@ -880,6 +885,46 @@ impl JobExecutor {
                 }
             }
         }
+    }
+
+    /// Puts the job's derivation file into the worker's store before the graph manager batches
+    /// it. The server inlines the derivation files it believes the worker lacks, but the dispatch
+    /// batch budget cuts that list short for any sizeable closure, and a derivation file registers
+    /// only once its references are in the store; a worker that did not evaluate the task (the
+    /// aarch64 worker of an x86_64-evaluated pull request) is then left without a copy. The
+    /// prefetch pulls the file and its closure from the server cache, the way exec jobs pull their
+    /// programs.
+    async fn ensure_derivation_file(&self, job: &BuildJob, updater: &mut JobUpdater) -> Result<()> {
+        let drv_path = &job.build.drv_path;
+        let present = || async {
+            self.store
+                .has_path(drv_path)
+                .await
+                .map_err(build::BuildError::transient)
+        };
+        if present().await? {
+            return Ok(());
+        }
+        graph::write_inline_drvs(&self.store, graph::inline_drv_files(&job.build)).await;
+        if present().await? {
+            return Ok(());
+        }
+        let _one_at_a_time = self.drv_pulls.lock().await;
+        if present().await? {
+            return Ok(());
+        }
+        let _phase = updater.phase(JobPhase::Prefetch);
+        tracing::info!(drv = %drv_path, "pulling the derivation file and its closure from the server cache");
+        let started = Instant::now();
+        crate::proto::prefetch::ensure_path(&self.store, drv_path, updater)
+            .await
+            .map_err(|e| failure::classify_prefetch_error(drv_path, e))?;
+        tracing::info!(
+            drv = %drv_path,
+            secs = started.elapsed().as_secs(),
+            "the derivation file and its closure are in the worker's store"
+        );
+        Ok(())
     }
 
     async fn adopt_copied_outputs<'a>(

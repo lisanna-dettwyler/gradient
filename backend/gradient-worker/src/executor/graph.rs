@@ -659,15 +659,7 @@ impl State {
         if !batch.members.iter().any(|member| member == drv_path) {
             batch.members.push(drv_path.to_owned());
         }
-        if let Some(drv_bytes) = &spec.drv_bytes {
-            batch.inline_drvs.push(InlineDrvFile {
-                path: spec.drv_path.clone(),
-                drv_bytes: drv_bytes.clone(),
-            });
-        }
-        batch
-            .inline_drvs
-            .extend(spec.missing_drv_files.iter().cloned());
+        batch.inline_drvs.extend(inline_drv_files(spec));
         if opened {
             AttachAction::OpenAdhocWindow {
                 system: system.to_owned(),
@@ -1106,34 +1098,8 @@ impl Inner {
 
     /// Writes the derivation files the server sent, dependencies first: the store refuses a
     /// derivation whose references it does not hold.
-    async fn write_inline_drvs(&self, mut inline_drvs: Vec<InlineDrvFile>) {
-        let mut seen = HashSet::new();
-        inline_drvs.retain(|drv| seen.insert(drv.path.clone()));
-        loop {
-            let mut remaining = Vec::new();
-            for drv in inline_drvs {
-                match self.store.has_path(&drv.path).await {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(error) => {
-                        debug!(path = %drv.path, error = %error, "store lookup of an inline derivation failed");
-                        return;
-                    }
-                }
-                match self.store.write_derivation(&drv.path, &drv.drv_bytes).await {
-                    Ok(()) => {}
-                    Err(error) => {
-                        debug!(path = %drv.path, error = %error, "inline derivation not written yet");
-                        remaining.push(drv);
-                    }
-                }
-            }
-            if remaining.is_empty() || remaining.len() == seen.len() {
-                return;
-            }
-            seen = remaining.iter().map(|drv| drv.path.clone()).collect();
-            inline_drvs = remaining;
-        }
+    async fn write_inline_drvs(&self, inline_drvs: Vec<InlineDrvFile>) {
+        write_inline_drvs(&self.store, inline_drvs).await;
     }
 
     async fn run_group(self: Arc<Self>, group: GroupId, system: String, roots: Vec<GroupRoot>) {
@@ -1644,10 +1610,101 @@ fn last_lines(text: &str, n: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// The derivation files a build job carries: the job's own first, then the input files the
+/// server believes the worker lacks, each path once.
+pub(crate) fn inline_drv_files(spec: &BuildSpec) -> Vec<InlineDrvFile> {
+    let mut seen = HashSet::new();
+    spec.drv_bytes
+        .iter()
+        .map(|drv_bytes| InlineDrvFile {
+            path: spec.drv_path.clone(),
+            drv_bytes: drv_bytes.clone(),
+        })
+        .chain(spec.missing_drv_files.iter().cloned())
+        .filter(|drv| seen.insert(drv.path.clone()))
+        .collect()
+}
+
+/// Writes derivation files into the store, dependencies first: the store refuses a derivation
+/// whose references it does not hold. A file whose references never arrive stays unwritten.
+pub(crate) async fn write_inline_drvs(store: &LocalNixStore, mut inline_drvs: Vec<InlineDrvFile>) {
+    let mut seen = HashSet::new();
+    inline_drvs.retain(|drv| seen.insert(drv.path.clone()));
+    loop {
+        let mut remaining = Vec::new();
+        for drv in inline_drvs {
+            match store.has_path(&drv.path).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    debug!(path = %drv.path, error = %error, "store lookup of an inline derivation failed");
+                    return;
+                }
+            }
+            match store.write_derivation(&drv.path, &drv.drv_bytes).await {
+                Ok(()) => {}
+                Err(error) => {
+                    debug!(path = %drv.path, error = %error, "inline derivation not written yet");
+                    remaining.push(drv);
+                }
+            }
+        }
+        if remaining.is_empty() || remaining.len() == seen.len() {
+            return;
+        }
+        seen = remaining.iter().map(|drv| drv.path.clone()).collect();
+        inline_drvs = remaining;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gradient_wire::messages::{BuildRequirement, BuildSpecKind, DerivationOutput};
+
+    #[test]
+    fn a_job_carries_its_own_derivation_file_first_and_each_input_file_once() {
+        let file = |path: &str, text: &[u8]| InlineDrvFile {
+            path: path.to_owned(),
+            drv_bytes: text.to_vec(),
+        };
+        let spec = BuildSpec {
+            drv_path: A.to_owned(),
+            drv_bytes: Some(b"Derive(a)".to_vec()),
+            missing_drv_files: vec![
+                file(B, b"Derive(b)"),
+                file(A, b"Derive(a)"),
+                file(C, b"Derive(c)"),
+                file(B, b"Derive(b)"),
+            ],
+            ..Default::default()
+        };
+
+        let files = inline_drv_files(&spec);
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+
+        assert_eq!(paths, vec![A, B, C]);
+    }
+
+    #[test]
+    fn a_job_without_a_copy_of_its_own_derivation_file_carries_the_input_files() {
+        let spec = BuildSpec {
+            drv_path: A.to_owned(),
+            drv_bytes: None,
+            missing_drv_files: vec![InlineDrvFile {
+                path: B.to_owned(),
+                drv_bytes: b"Derive(b)".to_vec(),
+            }],
+            ..Default::default()
+        };
+
+        let paths: Vec<String> = inline_drv_files(&spec)
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+
+        assert_eq!(paths, vec![B.to_owned()]);
+    }
 
     const A: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv";
     const B: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b.drv";
