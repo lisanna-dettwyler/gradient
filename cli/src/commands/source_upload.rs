@@ -11,6 +11,7 @@ use connector::ConnectorError;
 use connector::api::{BaseCommitRequest, DispatchResponse, SourceFinalize};
 use futures::StreamExt as _;
 use harmonia_file_nar::NarByteStream;
+use rand::distr::{Alphanumeric, SampleString};
 
 const SOURCE_UPLOAD_CHUNK_SIZE: usize = 32 * 1024 * 1024;
 
@@ -55,7 +56,14 @@ pub(crate) async fn start_via_nar(
         ));
     }
 
-    let upload = blake3::hash(&nar).to_hex().to_string();
+    // The server keys a staged upload by (caller, upload id), and an offset-0 chunk under an
+    // existing key starts that upload over. Concurrent `gradient build` calls on the same
+    // checkout (one commit's CI jobs under one API key) pack the same NAR, so an id made of
+    // the content hash alone let them reset each other: the server's byte count fell back to
+    // one chunk and every other caller reported a stalled upload. A nonce per call keeps the
+    // staged uploads apart.
+    let nonce = Alphanumeric.sample_string(&mut rand::rng(), 16);
+    let upload = format!("{}-{nonce}", blake3::hash(&nar).to_hex());
     let nar = bytes::Bytes::from(nar);
     let requests = client.build_requests();
     let total = nar.len() as u64;
