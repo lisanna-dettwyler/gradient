@@ -20,7 +20,8 @@ use gradient_scheduler::exec_secrets::{SecretResolutionError, server_secret_valu
 use gradient_scheduler::jobs::{Assignment, PendingJob};
 use gradient_wire::messages::{GitServerSshHostKey, HttpsGitCredential, ServerMessage};
 use gradient_wire::session::frame::SendError;
-use gradient_wire::types::{CredentialKind, CredentialScope, FlakeSource, Job};
+use gradient_entity::store_path::STORE_DIR;
+use gradient_wire::types::{CredentialKind, CredentialScope, FlakeSource, Job, JobContext};
 
 use super::store_paths::{outbound_message, project_mapper};
 
@@ -207,8 +208,26 @@ fn job_clone_url(job: &Job) -> Option<&str> {
             FlakeSource::Repository { url, .. } => Some(url),
             FlakeSource::Cached { .. } => None,
         },
-        Job::Exec(exec) => Some(&exec.context.repository),
+        Job::Exec(exec) => exec_clone_url(&exec.context),
         Job::Build(_) => None,
+    }
+}
+
+/// An exec job of an uploaded source (`gradient run`) names the store path of the upload as its
+/// repository and the checkout's remote and commit as `source_repository_commit`. The worker clones
+/// that remote for the history under the uploaded files, so the credentials are scoped to the
+/// remote: a store path names no host and matches no scope, which left every such job without the
+/// project's SSH key and HTTPS logins.
+fn exec_clone_url(context: &JobContext) -> Option<&str> {
+    match RepositoryLocation::of(&context.repository)
+        .clone_url
+        .starts_with(STORE_DIR)
+    {
+        true => context
+            .source_repository_commit
+            .as_ref()
+            .map(|base| base.url.as_str()),
+        false => Some(&context.repository),
     }
 }
 
@@ -719,6 +738,35 @@ mod tests {
                 .is_empty()
         );
         db.finish().await;
+    }
+
+    #[test]
+    fn an_exec_job_of_an_uploaded_source_scopes_the_credentials_to_its_source_repository() {
+        let mut job = exec_assignment(true, &[]).job;
+        let Job::Exec(exec) = &mut job else {
+            panic!("exec_assignment() builds an exec job");
+        };
+        exec.context.repository = "/nix/store/aaaa-source".into();
+        exec.context.source_repository_commit = None;
+        assert_eq!(job_clone_url(&job), None);
+
+        let Job::Exec(exec) = &mut job else {
+            unreachable!()
+        };
+        exec.context.source_repository_commit = Some(gradient_wire::types::RepositoryCommit {
+            url: "git+https://github.com/acme/app.git".into(),
+            commit: "abc123".into(),
+        });
+        assert_eq!(
+            job_clone_url(&job),
+            Some("git+https://github.com/acme/app.git")
+        );
+
+        let Job::Exec(exec) = &mut job else {
+            unreachable!()
+        };
+        exec.context.repository = "https://example.com/repo.git".into();
+        assert_eq!(job_clone_url(&job), Some("https://example.com/repo.git"));
     }
 
     fn exec_assignment(
