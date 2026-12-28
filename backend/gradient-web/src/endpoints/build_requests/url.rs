@@ -146,6 +146,7 @@ pub async fn post_url(
         BuildRequestSource {
             repository: repository_url.to_string(),
             commit_hash,
+            committed_at: None,
             commit_message: format!("Build request {url}@{label}"),
             target: body.target,
             input_overrides,

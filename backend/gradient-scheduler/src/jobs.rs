@@ -85,6 +85,10 @@ impl PendingEvalJob {
         follow.job.source = FlakeSource::Cached {
             store_path,
             commit: self.job.source.commit().map(str::to_owned),
+            last_modified: match &self.job.source {
+                FlakeSource::Cached { last_modified, .. } => *last_modified,
+                FlakeSource::Repository { .. } => None,
+            },
         };
         follow
     }
@@ -4316,6 +4320,7 @@ mod tests {
             source: FlakeSource::Cached {
                 store_path: "/nix/store/abc-source".into(),
                 commit: None,
+                last_modified: None,
             },
             wildcards: vec!["*".into()],
             timeout_secs: None,

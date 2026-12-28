@@ -214,6 +214,10 @@ pub(crate) async fn assign_continuations(scheduler: &Scheduler) -> anyhow::Resul
     Ok(())
 }
 
+fn epoch_seconds(time: Option<chrono::NaiveDateTime>) -> Option<i64> {
+    time.map(|time| time.and_utc().timestamp())
+}
+
 fn continuation_eval_job(
     continuation: &ContinuationRow,
     maps: &EvalAssignMaps,
@@ -225,6 +229,7 @@ fn continuation_eval_job(
     let (mut job, required_paths) = flake_job_for_eval_source(
         source,
         continuation.commit_sha.clone(),
+        epoch_seconds(continuation.committed_at),
         continuation.attributes.clone(),
         false,
         pending.job.input_overrides.clone(),
@@ -350,9 +355,9 @@ fn assemble_eval_job(
     // An `input_update` evaluation's own commit is blank until the PR is pushed. The fetch is
     // using the base recorded in the sidecar instead.
     let sidecar = maps.sidecars.get(&eval.id);
-    let commit_sha = match sidecar {
-        Some(s) => s.base_commit.clone(),
-        None => vec_to_hex(&commit.hash),
+    let (commit_sha, source_last_modified) = match sidecar {
+        Some(s) => (s.base_commit.clone(), None),
+        None => (vec_to_hex(&commit.hash), epoch_seconds(commit.committed_at)),
     };
 
     let input_overrides = maps.overrides.get(&eval.id).cloned().unwrap_or_default();
@@ -378,6 +383,7 @@ fn assemble_eval_job(
     let (mut flake_job, required_paths) = flake_job_for_eval_source(
         &eval.repository,
         commit_sha,
+        source_last_modified,
         wildcards,
         split_fetch,
         input_overrides,
@@ -751,6 +757,7 @@ fn build_nix_evaluation_fetch_url_access(
 pub(crate) fn flake_job_for_eval_source(
     repository: &str,
     commit_sha: String,
+    source_last_modified: Option<i64>,
     wildcards: Vec<String>,
     split_fetch: bool,
     input_overrides: Vec<gradient_wire::types::FlakeInputOverride>,
@@ -773,6 +780,7 @@ pub(crate) fn flake_job_for_eval_source(
             source: FlakeSource::Cached {
                 store_path: repository.to_owned(),
                 commit: (!commit_sha.bytes().all(|b| b == b'0')).then_some(commit_sha),
+                last_modified: source_last_modified,
             },
             wildcards,
             timeout_secs: None,
@@ -934,6 +942,7 @@ mod eval_source_tests {
         let (job, required) = flake_job_for_eval_source(
             "/nix/store/qgzxagd5bql1iqx0w8qzljwdlb06sn6n-source",
             "0".repeat(40),
+            None,
             vec!["*".into()],
             false,
             vec![],
@@ -960,6 +969,7 @@ mod eval_source_tests {
         let (job, required) = flake_job_for_eval_source(
             "/nix/store/qgzxagd5bql1iqx0w8qzljwdlb06sn6n-source",
             "0".repeat(40),
+            None,
             vec!["*".into()],
             true,
             vec![],
@@ -976,6 +986,7 @@ mod eval_source_tests {
             let (job, _) = flake_job_for_eval_source(
                 "/nix/store/qgzxagd5bql1iqx0w8qzljwdlb06sn6n-source",
                 sha,
+                None,
                 vec![],
                 false,
                 vec![],
@@ -993,6 +1004,7 @@ mod eval_source_tests {
         let (job, required) = flake_job_for_eval_source(
             "git@github.com:org/repo.git",
             "abc".into(),
+            None,
             vec!["*".into()],
             false,
             vec![],
@@ -1009,6 +1021,7 @@ mod eval_source_tests {
         let (job, _) = flake_job_for_eval_source(
             "https://h/o/r?dir=nix",
             sha.clone(),
+            None,
             vec!["*".into()],
             false,
             vec![],
@@ -1031,6 +1044,7 @@ mod eval_source_tests {
         let (job, _) = flake_job_for_eval_source(
             "https://h/o/r?submodules=1",
             sha.clone(),
+            None,
             vec!["*".into()],
             false,
             vec![],
@@ -1051,6 +1065,7 @@ mod eval_source_tests {
         let (job, _) = flake_job_for_eval_source(
             "git@github.com:org/repo.git",
             "abc".into(),
+            None,
             vec!["*".into()],
             false,
             vec![],

@@ -2952,6 +2952,7 @@ async fn r17_a_completed_fetch_job_enqueues_the_cached_follow_up_for_an_eval_wor
         FlakeSource::Cached {
             store_path: SOURCE.to_owned(),
             commit: fetched_commit,
+            last_modified: None,
         },
         "after 4: source of the follow-up"
     );

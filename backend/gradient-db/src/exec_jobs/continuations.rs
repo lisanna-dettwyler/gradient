@@ -21,6 +21,7 @@ pub struct ContinuationRow {
     pub job: ExecJobId,
     pub evaluation: MEvaluation,
     pub commit_sha: String,
+    pub committed_at: Option<chrono::NaiveDateTime>,
     pub attributes: Vec<String>,
     pub project: ProjectId,
 }
@@ -80,7 +81,8 @@ static IS_QUEUED_SQL: LazyLock<String> = LazyLock::new(|| {
 static QUEUED_UNTRACKED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT ev.*, c.exec_job AS continuation_job, c.attributes AS continuation_attributes, \
-         encode(cm.hash, 'hex') AS commit_hash, t.project AS project_id \
+         encode(cm.hash, 'hex') AS commit_hash, cm.committed_at AS commit_committed_at, \
+         t.project AS project_id \
          FROM exec_job_continuation c \
          JOIN evaluation ev ON ev.id = c.evaluation \
          JOIN commit cm ON cm.id = ev.commit \
@@ -220,6 +222,7 @@ fn continuation_row(row: &QueryResult) -> Result<ContinuationRow, DbErr> {
         job: row.try_get("", "continuation_job")?,
         evaluation: MEvaluation::from_query_result(row, "")?,
         commit_sha: row.try_get("", "commit_hash")?,
+        committed_at: row.try_get("", "commit_committed_at")?,
         attributes: serde_json::from_value(attributes)
             .map_err(|e| DbErr::Json(format!("continuation attributes: {e}")))?,
         project: row.try_get("", "project_id")?,

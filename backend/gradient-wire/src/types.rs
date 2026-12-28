@@ -47,6 +47,9 @@ pub enum FlakeSource {
         store_path: String,
         #[proto(59, default)]
         commit: Option<String>,
+        /// The commit's time in seconds since the epoch: the flake's `lastModified`.
+        #[proto(79, default)]
+        last_modified: Option<i64>,
     },
 }
 

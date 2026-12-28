@@ -20,6 +20,9 @@ pub struct Model {
     pub author_name: String,
     pub project: Option<ProjectId>,
     pub fetched_at: Option<chrono::NaiveDateTime>,
+    /// The commit's own time (git's committer date), known for build requests whose client
+    /// named its checkout; the evaluation hands it to the flake as `lastModified`.
+    pub committed_at: Option<chrono::NaiveDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

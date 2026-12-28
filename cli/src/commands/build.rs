@@ -16,7 +16,6 @@ use connector::api::ArtefactTree;
 use connector::api::{
     BaseCommitRequest, DispatchResponse, EvaluationStatus, InputOverrideBody, RunOptions,
 };
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct BuildParams {
@@ -132,17 +131,6 @@ pub(crate) async fn submit_build_request(
         out.err(ExitKind::Api, format!("Failed to read git index: {}", e));
     });
 
-    let repo_root = workdir.canonicalize().unwrap_or_else(|e| {
-        out.err(
-            ExitKind::Api,
-            format!("Failed to resolve repository directory: {e}"),
-        );
-    });
-
-    let tracked: HashSet<PathBuf> = index
-        .iter()
-        .map(|entry| PathBuf::from(String::from_utf8_lossy(&entry.path).into_owned()))
-        .collect();
     let mut entries: Vec<TrackedFile> = Vec::new();
     for entry in index.iter() {
         let path = match String::from_utf8(entry.path.clone()) {
@@ -150,25 +138,23 @@ pub(crate) async fn submit_build_request(
             Err(_) => continue,
         };
         let abs = workdir.join(&path);
-        match check_tracked_path_within_repo_root(&repo_root, &tracked, &abs) {
-            GitIndexPathUploadCheckResult::UploadFile => entries.push(TrackedFile { path, abs }),
+        match classify_tracked_path(&abs) {
+            GitIndexPathUploadCheckResult::UploadFile => entries.push(TrackedFile {
+                path,
+                abs,
+                link_target: None,
+            }),
+            GitIndexPathUploadCheckResult::UploadSymlink(target) => entries.push(TrackedFile {
+                path,
+                abs,
+                link_target: Some(target),
+            }),
             GitIndexPathUploadCheckResult::GitIndexPathDoesNotExistInWorkingTree => {
                 out.progress(format!("Skip {path}: deleted in the working tree."))
             }
-            GitIndexPathUploadCheckResult::SymlinkTargetNotTracked(target) => out.progress(format!(
-                "Skip {path}: it points to {target} through a symlink and git does not track that file.",
-                target = target.display()
-            )),
             GitIndexPathUploadCheckResult::PathNotUploadableFile => out.progress(format!(
-                "Skip {path}: not a regular file (directory symlink, git submodule, or broken symlink)."
+                "Skip {path}: not a regular file or symlink (directory or git submodule)."
             )),
-            GitIndexPathUploadCheckResult::SymlinkTargetOutsideRepository(target) => out.err(
-                ExitKind::Usage,
-                format!(
-                    "Refuse to upload {path}: it points to {target} through a symlink, outside the repository.",
-                    target = target.display()
-                ),
-            ),
         }
     }
 
@@ -181,8 +167,44 @@ pub(crate) async fn submit_build_request(
     }
 
     let source = find_remote_commit_and_url(&repo);
-    let started = start_via_nar(&client, &project, &entries, &params, source, quiet, out).await;
+    let checkout = head_checkout(&repo);
+    let started = start_via_nar(
+        &client, &project, &entries, &params, source, checkout, quiet, out,
+    )
+    .await;
     (client, started)
+}
+
+/// What the uploaded tree is in git's terms, for the flake's `self.rev` and
+/// `self.lastModified`: a flake read from a git checkout gets both from the HEAD commit, and
+/// a `path:` flake only gets them as query parameters, so the server is told. The commit is
+/// named only while the tracked files are HEAD's tree; a working tree with changes has no
+/// `rev` (nix gives it `dirtyRev` instead) but keeps HEAD's time, as nix does.
+fn head_checkout(repo: &git2::Repository) -> Checkout {
+    let Some(commit) = repo.head().ok().and_then(|head| head.peel_to_commit().ok()) else {
+        return Checkout::default();
+    };
+    let last_modified = Some(commit.time().seconds());
+    let mut options = git2::StatusOptions::new();
+    options
+        .include_untracked(false)
+        .include_ignored(false)
+        .exclude_submodules(true);
+    let clean = repo
+        .statuses(Some(&mut options))
+        .map(|statuses| statuses.is_empty())
+        .unwrap_or(false);
+    Checkout {
+        rev: clean.then(|| commit.id().to_string()),
+        last_modified,
+    }
+}
+
+/// The git facts of the uploaded tree that a `path:` flake cannot find out by itself.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct Checkout {
+    pub(crate) rev: Option<String>,
+    pub(crate) last_modified: Option<i64>,
 }
 
 fn warn_filtered_files(repo: &git2::Repository, entries: &[TrackedFile]) -> Option<String> {
@@ -449,48 +471,49 @@ async fn download_result_dir(
 pub(crate) struct TrackedFile {
     pub(crate) path: String,
     pub(crate) abs: PathBuf,
+    /// A symlink's target, kept verbatim: the upload holds the link itself, as git and the
+    /// git flake fetcher do, never what it points to.
+    pub(crate) link_target: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
 enum GitIndexPathUploadCheckResult {
     UploadFile,
+    UploadSymlink(PathBuf),
     GitIndexPathDoesNotExistInWorkingTree,
     PathNotUploadableFile,
-    SymlinkTargetOutsideRepository(PathBuf),
-    SymlinkTargetNotTracked(PathBuf),
 }
 
-fn check_tracked_path_within_repo_root(
-    repo_root: &Path,
-    tracked: &HashSet<PathBuf>,
-    abs: &Path,
-) -> GitIndexPathUploadCheckResult {
+/// What a tracked path is in the working tree. A symlink is uploaded as a symlink with its
+/// target string, whatever it points to (a tracked file, a directory, a path outside the
+/// repository, nothing): that is what git stores and what a flake read from the checkout
+/// sees, and following the link instead changes every derivation that uses the path.
+fn classify_tracked_path(abs: &Path) -> GitIndexPathUploadCheckResult {
     let Ok(metadata) = abs.symlink_metadata() else {
         return GitIndexPathUploadCheckResult::GitIndexPathDoesNotExistInWorkingTree;
     };
-    if !metadata.is_file() && !metadata.is_symlink() {
-        return GitIndexPathUploadCheckResult::PathNotUploadableFile;
+    if metadata.is_symlink() {
+        return match std::fs::read_link(abs) {
+            Ok(target) => GitIndexPathUploadCheckResult::UploadSymlink(target),
+            Err(_) => GitIndexPathUploadCheckResult::PathNotUploadableFile,
+        };
     }
-    let Ok(target) = abs.canonicalize() else {
-        return GitIndexPathUploadCheckResult::PathNotUploadableFile;
-    };
-    match target.strip_prefix(repo_root) {
-        Err(_) => GitIndexPathUploadCheckResult::SymlinkTargetOutsideRepository(target),
-        Ok(_) if !target.is_file() => GitIndexPathUploadCheckResult::PathNotUploadableFile,
-        Ok(path) if tracked.contains(path) => GitIndexPathUploadCheckResult::UploadFile,
-        Ok(_) => GitIndexPathUploadCheckResult::SymlinkTargetNotTracked(target),
+    if metadata.is_file() {
+        GitIndexPathUploadCheckResult::UploadFile
+    } else {
+        GitIndexPathUploadCheckResult::PathNotUploadableFile
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        GitIndexPathUploadCheckResult, TrackedFile, check_tracked_path_within_repo_root,
-        failure_message, find_remote_commit_and_url, is_accepted_remote_url, normalize_installable,
-        normalize_target, result_link_name, strip_url_credentials, warn_filtered_files,
+        Checkout, GitIndexPathUploadCheckResult, TrackedFile, classify_tracked_path,
+        failure_message, find_remote_commit_and_url, head_checkout, is_accepted_remote_url,
+        normalize_installable, normalize_target, result_link_name, strip_url_credentials,
+        warn_filtered_files,
     };
     use connector::api::EvaluationStatus;
-    use std::collections::HashSet;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
@@ -583,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn tracked_paths_upload_only_files_inside_the_repository() {
+    fn tracked_symlinks_upload_as_the_links_git_stores_not_their_targets() {
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("id_ed25519");
         std::fs::write(&secret, "key").unwrap();
@@ -593,48 +616,72 @@ mod tests {
         std::fs::write(root.join("flake.nix"), "{}").unwrap();
         std::fs::create_dir(root.join("lib")).unwrap();
         symlink("flake.nix", root.join("in-repo-link")).unwrap();
-        symlink(&secret, root.join("leaking-link")).unwrap();
+        symlink(&secret, root.join("outside-link")).unwrap();
         symlink("lib", root.join("directory-link")).unwrap();
         symlink("gone", root.join("broken-link")).unwrap();
         std::fs::write(root.join(".env"), "secret").unwrap();
         symlink("../.env", root.join("lib/untracked-link")).unwrap();
 
-        let tracked = HashSet::from([PathBuf::from("flake.nix")]);
-        let check =
-            |name: &str| check_tracked_path_within_repo_root(&root, &tracked, &root.join(name));
-        assert_eq!(
-            check("lib/untracked-link"),
-            GitIndexPathUploadCheckResult::SymlinkTargetNotTracked(root.join(".env"))
-        );
+        let check = |name: &str| classify_tracked_path(&root.join(name));
         assert_eq!(
             check("flake.nix"),
             GitIndexPathUploadCheckResult::UploadFile
         );
+        // the link's own target string, never the target's content
         assert_eq!(
             check("in-repo-link"),
-            GitIndexPathUploadCheckResult::UploadFile
+            GitIndexPathUploadCheckResult::UploadSymlink(PathBuf::from("flake.nix"))
         );
         assert_eq!(
-            check("leaking-link"),
-            GitIndexPathUploadCheckResult::SymlinkTargetOutsideRepository(
-                secret.canonicalize().unwrap()
-            )
+            check("lib/untracked-link"),
+            GitIndexPathUploadCheckResult::UploadSymlink(PathBuf::from("../.env"))
+        );
+        assert_eq!(
+            check("outside-link"),
+            GitIndexPathUploadCheckResult::UploadSymlink(secret.clone())
         );
         assert_eq!(
             check("directory-link"),
-            GitIndexPathUploadCheckResult::PathNotUploadableFile
+            GitIndexPathUploadCheckResult::UploadSymlink(PathBuf::from("lib"))
+        );
+        assert_eq!(
+            check("broken-link"),
+            GitIndexPathUploadCheckResult::UploadSymlink(PathBuf::from("gone"))
         );
         assert_eq!(
             check("lib"),
             GitIndexPathUploadCheckResult::PathNotUploadableFile
         );
         assert_eq!(
-            check("broken-link"),
-            GitIndexPathUploadCheckResult::PathNotUploadableFile
-        );
-        assert_eq!(
             check("deleted.nix"),
             GitIndexPathUploadCheckResult::GitIndexPathDoesNotExistInWorkingTree
+        );
+    }
+
+    #[test]
+    fn the_checkout_names_head_only_while_the_tree_is_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        assert_eq!(head_checkout(&repo), Checkout::default(), "no commit yet");
+
+        let head = commit_file(&repo, "flake.nix");
+        let time = repo.find_commit(head).unwrap().time().seconds();
+        assert_eq!(
+            head_checkout(&repo),
+            Checkout {
+                rev: Some(head.to_string()),
+                last_modified: Some(time),
+            }
+        );
+
+        std::fs::write(dir.path().join("flake.nix"), "changed").unwrap();
+        assert_eq!(
+            head_checkout(&repo),
+            Checkout {
+                rev: None,
+                last_modified: Some(time),
+            },
+            "a tree with changes is not HEAD, but keeps HEAD's time like nix does"
         );
     }
 
@@ -650,6 +697,7 @@ mod tests {
         let entries = ["flake.nix", "secrets/key", "secrets/plain"].map(|path| TrackedFile {
             path: path.to_owned(),
             abs: dir.path().join(path),
+            link_target: None,
         });
 
         assert_eq!(warn_filtered_files(&repo, &entries[..1]), None);

@@ -31,6 +31,12 @@ pub struct DispatchRequest {
     pub run: Option<RunOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<BaseCommitRequest>,
+    /// See [`SourceFinalize::rev`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// See [`SourceFinalize::last_modified`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
@@ -71,6 +77,14 @@ pub struct SourceFinalize {
     pub run: Option<RunOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<BaseCommitRequest>,
+    /// The checkout's HEAD commit (40 hex characters) when the uploaded tracked files are that
+    /// commit's tree, so `self.rev` of the uploaded flake reads the same as in the checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// The HEAD commit's time in seconds since the epoch, so `self.lastModified` of the
+    /// uploaded flake reads the same as in the checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]

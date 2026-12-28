@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::commands::build::{BuildParams, TrackedFile, input_overrides_to_body};
+use crate::commands::build::{BuildParams, Checkout, TrackedFile, input_overrides_to_body};
 use crate::error::{CliError, FileAction};
 use crate::output::{ExitKind, Output};
 use connector::ConnectorError;
@@ -23,6 +23,7 @@ pub(crate) async fn start_via_nar(
     entries: &[TrackedFile],
     params: &BuildParams,
     source: Option<BaseCommitRequest>,
+    checkout: Checkout,
     quiet: bool,
     out: Output,
 ) -> DispatchResponse {
@@ -35,8 +36,13 @@ pub(crate) async fn start_via_nar(
             std::fs::create_dir_all(parent)
                 .unwrap_or_else(|e| out.fail(CliError::file(FileAction::Stage, &entry.path, e)));
         }
-        std::fs::copy(&entry.abs, &dest)
-            .unwrap_or_else(|e| out.fail(CliError::file(FileAction::Stage, &entry.path, e)));
+        // A symlink is staged as a symlink (the NAR then holds the link, as git does); a
+        // file is copied with its mode, so the executable bit survives.
+        match &entry.link_target {
+            Some(target) => std::os::unix::fs::symlink(target, &dest),
+            None => std::fs::copy(&entry.abs, &dest).map(|_| ()),
+        }
+        .unwrap_or_else(|e| out.fail(CliError::file(FileAction::Stage, &entry.path, e)));
     }
 
     let mut stream = NarByteStream::new(staging.path().to_path_buf());
@@ -87,20 +93,48 @@ pub(crate) async fn start_via_nar(
         }
     }
 
-    let body = SourceFinalize {
+    let body = |checkout: &Checkout| SourceFinalize {
         target: params.target.clone(),
         system: params.system.clone(),
         input_overrides: input_overrides_to_body(&params.overrides),
         run: params.run.clone(),
-        source,
+        source: source.clone(),
+        rev: checkout.rev.clone(),
+        last_modified: checkout.last_modified,
     };
-    match requests.finalize_source(&upload, project, body).await {
+    let result = match requests
+        .finalize_source(&upload, project, body(&checkout))
+        .await
+    {
+        // A server from before named checkouts refuses the two fields outright; it still
+        // takes the upload the old way, where the flake has no `rev` and `lastModified`.
+        Err(e) if is_unknown_checkout_fields_refusal(&e) && checkout != Checkout::default() => {
+            out.progress(
+                "The server does not take the checkout's commit and time yet: the remote evaluation reads self.rev and self.lastModified as unset.",
+            );
+            requests
+                .finalize_source(&upload, project, body(&Checkout::default()))
+                .await
+        }
+        other => other,
+    };
+    match result {
         Ok(d) => d,
         Err(e) => out.err(
             ExitKind::from(&e),
             upload_error_message(&e, nar_len, file_count, project),
         ),
     }
+}
+
+fn is_unknown_checkout_fields_refusal(err: &ConnectorError) -> bool {
+    matches!(
+        err,
+        ConnectorError::Api { status, message }
+            if status.as_u16() == 400
+                && message.contains("Unknown fields")
+                && (message.contains("rev") || message.contains("last_modified"))
+    )
 }
 
 fn human_bytes(n: usize) -> String {

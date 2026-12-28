@@ -128,6 +128,8 @@ pub async fn post_dispatch(
             input_overrides,
             run: body.run,
             source: body.source,
+            rev: body.rev,
+            last_modified: body.last_modified,
             session: Some(session),
         },
     )
@@ -166,6 +168,8 @@ pub(super) struct BuildRequestOptions {
     pub input_overrides: Vec<(String, String)>,
     pub run: Option<RunOptions>,
     pub source: Option<BaseCommitRequest>,
+    pub rev: Option<String>,
+    pub last_modified: Option<i64>,
     pub session: Option<MUploadSession>,
 }
 
@@ -182,11 +186,28 @@ fn parse_base_commit(source: BaseCommitRequest) -> Result<(String, Vec<u8>), Bui
     Ok((repository.to_string(), commit_hash))
 }
 
+fn parse_rev(rev: &str) -> Result<Vec<u8>, BuildRequestRefusal> {
+    hex_to_vec(rev)
+        .ok()
+        .filter(|hash| hash.len() == COMMIT_HASH_BYTES)
+        .ok_or(BuildRequestRefusal::InvalidRev)
+}
+
+/// The uploaded tree's commit time, kept on the commit row so that the evaluation can give
+/// the flake the checkout's `lastModified`.
+fn commit_time(seconds: Option<i64>) -> Option<chrono::NaiveDateTime> {
+    seconds
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|time| time.naive_utc())
+}
+
 pub(super) struct AcceptedBuildRequestOptions {
     target: Option<String>,
     input_overrides: Vec<(String, String)>,
     run: Option<RunOptions>,
     base: Option<(String, Vec<u8>)>,
+    rev: Option<Vec<u8>>,
+    last_modified: Option<i64>,
     session: Option<MUploadSession>,
 }
 
@@ -199,12 +220,15 @@ pub(super) async fn check_build_request_before_archive(
         check_flake_input_override(input_name, url)?;
     }
     let base = options.source.map(parse_base_commit).transpose()?;
+    let rev = options.rev.as_deref().map(parse_rev).transpose()?;
     refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
     Ok(AcceptedBuildRequestOptions {
         target: options.target,
         input_overrides: options.input_overrides,
         run: options.run,
         base,
+        rev,
+        last_modified: options.last_modified,
         session: options.session,
     })
 }
@@ -290,7 +314,11 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
         sender,
         BuildRequestSource {
             repository: stored.full(),
-            commit_hash: vec![0; 20],
+            // The checkout's commit, when the client named it: the evaluation then reads the
+            // source as `path:<store path>?rev=<commit>&lastModified=<time>`, and `self.rev`
+            // and `self.lastModified` match the checkout the client built from.
+            commit_hash: options.rev.unwrap_or_else(|| vec![0; COMMIT_HASH_BYTES]),
+            committed_at: commit_time(options.last_modified),
             commit_message: format!("Build request {}", nar.store_hash),
             target: options.target,
             input_overrides: options.input_overrides,
@@ -332,6 +360,7 @@ fn stored_source_path(mapper: &StorePathMapper, store_path: &str) -> anyhow::Res
 pub(super) struct BuildRequestSource {
     pub repository: String,
     pub commit_hash: Vec<u8>,
+    pub committed_at: Option<chrono::NaiveDateTime>,
     pub commit_message: String,
     pub target: Option<String>,
     pub input_overrides: Vec<(String, String)>,
@@ -392,6 +421,7 @@ pub(super) async fn queue_build_request<C: ConnectionTrait>(
             hash: source.commit_hash,
             author: sender.user_id(),
             author_name,
+            committed_at: source.committed_at,
             ..Default::default()
         },
     )

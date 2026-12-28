@@ -371,10 +371,24 @@ fn source_flake_url(job: &FlakeJob, local_flake_path: Option<&str>) -> String {
                 .unwrap_or_else(|_| url.clone());
         }
     };
-    match job.source.commit() {
-        Some(commit) => format!("path:{store_path}?rev={commit}"),
-        None => format!("path:{store_path}"),
+    // `path:` flakes take the git facts as query parameters: with `rev` and `lastModified`
+    // the flake's `self.rev`, `self.lastModified` and `self.lastModifiedDate` read as in the
+    // git checkout the source was uploaded from, and derivations that use them keep their
+    // paths.
+    let mut url = format!("path:{store_path}");
+    let mut separator = '?';
+    if let Some(commit) = job.source.commit() {
+        url.push_str(&format!("{separator}rev={commit}"));
+        separator = '&';
     }
+    if let FlakeSource::Cached {
+        last_modified: Some(last_modified),
+        ..
+    } = &job.source
+    {
+        url.push_str(&format!("{separator}lastModified={last_modified}"));
+    }
+    url
 }
 
 pub(super) fn with_flake_dir(flake_ref: String, flake_dir: Option<&str>) -> String {
@@ -1665,6 +1679,7 @@ mod tests {
             source: FlakeSource::Cached {
                 store_path: store_path.into(),
                 commit: None,
+                last_modified: None,
             },
             input_overrides: vec![gradient_wire::types::FlakeInputOverride {
                 input_name: "secret".into(),
@@ -1699,6 +1714,7 @@ mod tests {
             source: FlakeSource::Cached {
                 store_path: source.path().to_str().unwrap().into(),
                 commit: None,
+                last_modified: None,
             },
             ..make_flake_job("unused")
         };
@@ -1787,10 +1803,30 @@ mod tests {
         job.source = FlakeSource::Cached {
             store_path: "/nix/store/x-source".into(),
             commit: Some("abc123".into()),
+            last_modified: None,
         };
         assert_eq!(
             build_flake_url(&job, None),
             "path:/nix/store/x-source?rev=abc123&dir=nix"
+        );
+    }
+
+    #[test]
+    fn an_uploaded_source_with_its_checkout_named_keeps_rev_and_last_modified() {
+        let mut job = make_flake_job("https://h/o/r");
+        job.source = FlakeSource::Cached {
+            store_path: "/nix/store/x-source".into(),
+            commit: Some("abc123".into()),
+            last_modified: Some(1_700_000_000),
+        };
+        assert_eq!(
+            build_flake_url(&job, None),
+            "path:/nix/store/x-source?rev=abc123&lastModified=1700000000"
+        );
+        job.flake_dir = Some("nix".into());
+        assert_eq!(
+            build_flake_url(&job, None),
+            "path:/nix/store/x-source?rev=abc123&lastModified=1700000000&dir=nix"
         );
     }
 
@@ -1800,6 +1836,7 @@ mod tests {
         job.source = FlakeSource::Cached {
             store_path: "/nix/store/x-source".into(),
             commit: None,
+            last_modified: None,
         };
         assert_eq!(build_flake_url(&job, None), "path:/nix/store/x-source");
     }
@@ -1809,6 +1846,7 @@ mod tests {
         let cached = FlakeSource::Cached {
             store_path: "/nix/store/abc-source".into(),
             commit: None,
+            last_modified: None,
         };
         assert_eq!(
             required_local_source(&cached),

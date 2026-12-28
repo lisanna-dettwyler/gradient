@@ -1143,6 +1143,7 @@ mod tests {
             source: FlakeSource::Cached {
                 store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source".into(),
                 commit: None,
+                last_modified: None,
             },
             wildcards: vec![],
             timeout_secs: None,
@@ -1359,6 +1360,7 @@ mod tests {
             source: FlakeSource::Cached {
                 store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-source".into(),
                 commit: None,
+                last_modified: None,
             },
             flake_dir: Some("../x".into()),
             ..make_flake_job()
@@ -1399,6 +1401,7 @@ mod tests {
             source: FlakeSource::Cached {
                 store_path: store_path.display().to_string(),
                 commit: None,
+                last_modified: None,
             },
             ..make_flake_job()
         }

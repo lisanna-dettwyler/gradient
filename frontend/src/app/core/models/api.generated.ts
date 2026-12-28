@@ -1085,6 +1085,8 @@ export interface DispatchRequest {
   input_overrides?: InputOverrideBody[];
   run?: RunOptions | null;
   source?: BaseCommitRequest | null;
+  rev?: string | null;
+  last_modified?: number | null;
 }
 
 export interface DispatchResponse {
@@ -3163,6 +3165,8 @@ export interface SourceFinalize {
   input_overrides?: InputOverrideBody[];
   run?: RunOptions | null;
   source?: BaseCommitRequest | null;
+  rev?: string | null;
+  last_modified?: number | null;
 }
 
 export interface SourceUploadForm {

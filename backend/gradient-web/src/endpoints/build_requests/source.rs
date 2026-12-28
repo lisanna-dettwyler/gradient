@@ -97,6 +97,8 @@ pub async fn post_source(
                 input_overrides: Vec::new(),
                 run: None,
                 source: None,
+                rev: None,
+                last_modified: None,
                 session: None,
             },
         )
@@ -304,6 +306,8 @@ pub async fn source_finalize(
             input_overrides,
             run: body.run,
             source: body.source,
+            rev: body.rev,
+            last_modified: body.last_modified,
             session: None,
         },
     )

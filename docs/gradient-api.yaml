@@ -22018,6 +22018,17 @@ components:
           oneOf:
           - $ref: '#/components/schemas/BaseCommitRequest'
           - type: 'null'
+        rev:
+          type:
+          - string
+          - 'null'
+          description: See [`SourceFinalize::rev`].
+        last_modified:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: See [`SourceFinalize::last_modified`].
       additionalProperties: false
     DispatchResponse:
       type: object
@@ -28266,6 +28277,21 @@ components:
           oneOf:
           - $ref: '#/components/schemas/BaseCommitRequest'
           - type: 'null'
+        rev:
+          type:
+          - string
+          - 'null'
+          description: |-
+            The checkout's HEAD commit (40 hex characters) when the uploaded tracked files are that
+            commit's tree, so `self.rev` of the uploaded flake reads the same as in the checkout.
+        last_modified:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            The HEAD commit's time in seconds since the epoch, so `self.lastModified` of the
+            uploaded flake reads the same as in the checkout.
       additionalProperties: false
     SourceUploadForm:
       type: object
