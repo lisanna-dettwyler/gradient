@@ -177,6 +177,14 @@ pub(crate) fn w_network_secrets() -> Profile {
     }
 }
 
+/// A fetch worker: network, secrets and the evaluation pool an input fetch runs in.
+pub(crate) fn w_network_secrets_eval() -> Profile {
+    Profile {
+        caps: caps(true, true, true, false),
+        hardware: None,
+    }
+}
+
 pub(crate) fn eval_key(evaluation: EvaluationId) -> String {
     crate::jobs::eval_job_key(evaluation, 0)
 }

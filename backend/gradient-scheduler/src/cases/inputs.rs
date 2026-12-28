@@ -16,7 +16,7 @@ use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 
 use super::{
     A, A_OUT, CaseShapes, Profile, SchedulerCase, eval_key, output_nar, w_all, w_network_eval,
-    w_network_secrets,
+    w_network_secrets, w_network_secrets_eval,
 };
 
 const W1: &str = "w1";
@@ -130,7 +130,7 @@ async fn an_unpinned_nix_channel_of_the_job_is_fetched_with_pure_eval_off() {
     let case = SchedulerCase::start(shape().evalq(e1)).await;
     enable_project_nix_channel(&case, e1).await;
     evaluating(&case, W1, e1).await;
-    case.connect(W2, w_network_secrets().slots(2)).await;
+    case.connect(W2, w_network_secrets_eval().slots(2)).await;
     case.job_limit(W2, JobKind::Build, 2).await;
 
     case.input_request(
@@ -156,7 +156,7 @@ async fn an_unpinned_nix_channel_of_an_unapproved_fork_is_refused() {
     let case = SchedulerCase::start(shape().evalq(e1).mark_not_allowed_project_credentials()).await;
     enable_project_nix_channel(&case, e1).await;
     evaluating(&case, W1, e1).await;
-    case.connect(W2, w_network_secrets().slots(2)).await;
+    case.connect(W2, w_network_secrets_eval().slots(2)).await;
     case.job_limit(W2, JobKind::Build, 2).await;
 
     case.input_request(
@@ -206,7 +206,7 @@ async fn unlocked_tarballs_outside_the_unpinned_nix_channels_of_the_job_keep_pur
     .await
     .expect("the channel pin is written");
     evaluating(&case, W1, e1).await;
-    case.connect(W2, w_network_secrets().slots(2)).await;
+    case.connect(W2, w_network_secrets_eval().slots(2)).await;
     case.job_limit(W2, JobKind::Build, 2).await;
 
     case.input_request(
@@ -888,7 +888,45 @@ async fn i08_fetch_progress_reaches_every_waiting_evaluation() {
 }
 
 fn w_fetch() -> Profile {
-    w_network_secrets().slots(1)
+    w_network_secrets_eval().slots(1)
+}
+
+#[tokio::test]
+async fn i14_an_input_fetch_never_goes_to_a_worker_without_evaluation() {
+    let e1 = EvaluationId::now_v7();
+    let case = SchedulerCase::start(shape().evalq(e1)).await;
+    evaluating(&case, W1, e1).await;
+    // network, secrets and a free slot, but registered without evaluation: an exec-only host
+    case.connect(W2, w_network_secrets().slots(1)).await;
+    case.job_limit(W2, JobKind::Build, 1).await;
+
+    case.input_request(W1, &eval_key(e1), "r1", SSH_REQUEST)
+        .await;
+    case.build_kick_pass().await;
+    assert_eq!(
+        fetches_of(&case, &[W1, W2]),
+        vec![],
+        "after 1: W2 cannot run the fetch and is not asked"
+    );
+    assert_eq!(case.input_waits(), 1, "after 1: the request waits");
+    assert_eq!(
+        wait_messages(&case, e1).await,
+        vec!["waiting for a worker with network and secrets to fetch an input".to_owned()],
+        "after 1: W2 counts as no fetch worker"
+    );
+    case.check("step 1").await;
+
+    case.connect(W3, w_fetch()).await;
+    case.job_limit(W3, JobKind::Build, 1).await;
+    case.build_kick_pass().await;
+    assert_eq!(
+        single_fetch(&case, &[W1, W2, W3]).worker,
+        W3,
+        "after 2: the worker with evaluation takes the fetch"
+    );
+    case.check("step 2").await;
+
+    case.finish().await;
 }
 
 #[tokio::test]

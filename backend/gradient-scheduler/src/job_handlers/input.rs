@@ -663,8 +663,12 @@ fn read_store_path_from_worker_input_response(response: &str) -> Option<String> 
         .map(str::to_owned)
 }
 
+/// A worker runs an input fetch in its evaluation pool, so a worker registered without
+/// evaluation (an exec-only host) has nowhere to run it and answers the fetch with a failure
+/// that ends the evaluation. Such a worker never gets the fetch.
 fn can_ever_fetch(worker: &WorkerInfo, fetch: &UnassignedFetch) -> bool {
     !worker.draining
+        && worker.capabilities.eval
         && !fetch.excluded.contains(&worker.id)
         && worker.project_access.contains(&fetch.project)
         && (!fetch.needs_pure_eval_off
