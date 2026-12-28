@@ -2091,6 +2091,7 @@ impl SchedulerCore {
             missing_nar_size: self.tracker.active_job_missing_nar_size(job_id),
             output_nar_bytes: job.estimate.output_nar_bytes,
             upload_expected_at: self.tracker.active_job_upload_expected_at(job_id),
+            download_expected_end: self.tracker.active_job_download_expected_end(job_id),
         })
     }
 

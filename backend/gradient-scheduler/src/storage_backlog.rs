@@ -23,6 +23,10 @@ pub(crate) struct BuildTransfer {
     pub(crate) missing_nar_size: Option<u64>,
     pub(crate) output_nar_bytes: Option<u64>,
     pub(crate) upload_expected_at: Option<Instant>,
+    /// After this instant a build that reported no stage yet no longer counts as a due download:
+    /// its transfer ended, or it never went through the server's storage (a whole-graph member
+    /// fetches its inputs on the cluster node and reports `Build` only once it starts there).
+    pub(crate) download_expected_end: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -160,7 +164,10 @@ impl AssignedJobTransfers {
         limit: Duration,
         instance: &InstanceContext,
     ) {
-        backlog.download_secs = instance.download_storage_secs(self.download_bytes);
+        backlog.download_secs = instance.download_storage_secs(
+            self.download_bytes
+                .saturating_sub(self.expired_download_bytes(now)),
+        );
         backlog.expected_uploads.clear();
         backlog
             .expected_uploads
@@ -180,6 +187,20 @@ impl AssignedJobTransfers {
             );
         backlog.upload_secs = instance
             .upload_storage_secs(backlog.upload_bytes_starting_near(0.0, limit.as_secs_f64()));
+    }
+
+    /// Bytes of builds without a stage report whose expected download end has passed. They stay
+    /// in `download_bytes` for the wake-up snapshots but are no longer due storage work.
+    fn expired_download_bytes(&self, now: Instant) -> u64 {
+        self.by_worker
+            .values()
+            .flat_map(|jobs| jobs.values())
+            .filter(|entry| entry.stage.is_none())
+            .filter_map(|entry| entry.build)
+            .filter(|build| !build.substitute)
+            .filter(|build| build.download_expected_end.is_some_and(|end| end <= now))
+            .map(|build| large_bytes(build.missing_nar_size).unwrap_or(0))
+            .fold(0u64, u64::saturating_add)
     }
 
     fn entry(&self, worker: &str, job_id: &str) -> Option<AssignedJobTransfer> {
@@ -260,5 +281,91 @@ fn seconds_until(at: Instant, now: Instant, limit: Duration) -> Option<f64> {
     match at.checked_duration_since(now) {
         Some(ahead) => Some(ahead.as_secs_f64()),
         None => (now.duration_since(at) <= limit).then_some(0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gradient_pool::score::context::StorageTransferCost;
+
+    const MB: u64 = 1_000_000;
+
+    fn one_mb_per_sec() -> InstanceContext {
+        InstanceContext {
+            compression_ratio: Some(1.0),
+            download_cost: StorageTransferCost {
+                shared_storage_mbps: Some(8.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn transfer(missing: u64, download_expected_end: Option<Instant>) -> BuildTransfer {
+        BuildTransfer {
+            substitute: false,
+            missing_nar_size: Some(missing),
+            output_nar_bytes: None,
+            upload_expected_at: None,
+            download_expected_end,
+        }
+    }
+
+    fn due_download_secs(transfers: &AssignedJobTransfers, now: Instant) -> f64 {
+        let mut backlog = StorageBacklog::default();
+        transfers.fill_backlog(
+            &mut backlog,
+            now,
+            Duration::from_secs(120),
+            &one_mb_per_sec(),
+        );
+        backlog.download_secs
+    }
+
+    #[test]
+    fn a_build_without_a_stage_report_counts_until_its_expected_download_end() {
+        let now = Instant::now();
+        let mut transfers = AssignedJobTransfers::default();
+        let soon = Some(now + Duration::from_secs(60));
+        let passed = Some(now - Duration::from_secs(1));
+        transfers.set_job_transfer_data("w1", "build:a", Some(transfer(50 * MB, soon)));
+        transfers.set_job_transfer_data("w1", "build:b", Some(transfer(30 * MB, passed)));
+        transfers.set_job_transfer_data("w2", "build:c", Some(transfer(20 * MB, None)));
+
+        assert_eq!(
+            due_download_secs(&transfers, now).round(),
+            70.0,
+            "build:b passed its expected download end and is left out"
+        );
+        assert_eq!(
+            due_download_secs(&transfers, now + Duration::from_secs(61)).round(),
+            20.0,
+            "build:a expires too; build:c has no deadline and keeps counting"
+        );
+        assert_eq!(
+            transfers.transfer_load().download_bytes,
+            100 * MB,
+            "the wake-up snapshot still carries every assigned transfer"
+        );
+    }
+
+    #[test]
+    fn a_reported_prefetch_stage_counts_past_the_expected_download_end() {
+        let now = Instant::now();
+        let mut transfers = AssignedJobTransfers::default();
+        let passed = Some(now - Duration::from_secs(1));
+        transfers.set_job_transfer_data("w1", "build:a", Some(transfer(50 * MB, passed)));
+        assert_eq!(due_download_secs(&transfers, now).round(), 0.0);
+
+        transfers.set_job_stage_count("w1", "build:a", BuildStage::Prefetch, true);
+        assert_eq!(
+            due_download_secs(&transfers, now).round(),
+            50.0,
+            "the worker says it is downloading, so the transfer is due until it ends"
+        );
+
+        transfers.set_job_stage_count("w1", "build:a", BuildStage::Build, false);
+        assert_eq!(due_download_secs(&transfers, now).round(), 0.0);
     }
 }

@@ -767,6 +767,23 @@ fn wins(sc: &ScoredCandidate) -> bool {
     !sc.vetoed && sc.total >= gradient_pool::score::weights::ASSIGN_FLOOR
 }
 
+/// A build that reported no stage this many times its expected download after its assignment
+/// no longer counts as a due download for the storage backlog.
+pub(crate) const DOWNLOAD_DEADLINE_ESTIMATE_FACTOR: f64 = 10.0;
+
+/// Seconds after an assignment until a build without a stage report stops counting as a due
+/// download: ten times its expected download, at least the storage backlog limit. A whole-graph
+/// member fetches its inputs on the cluster node and reports `Build` only once it starts there,
+/// so without the deadline its whole missing closure would hold the backlog for the queue time
+/// of its group.
+fn download_deadline_secs(
+    estimate: &gradient_pool::score::rules::estimated_time::TimeEstimate,
+    storage_backlog_limit_secs: u64,
+) -> f64 {
+    (DOWNLOAD_DEADLINE_ESTIMATE_FACTOR * (estimate.download_secs + estimate.path_secs))
+        .max(storage_backlog_limit_secs as f64)
+}
+
 fn wait_score(time_until_free: Option<Duration>) -> f64 {
     time_until_free.unwrap_or_default().as_secs_f64() * ESTIMATED_TIME_POINTS_PER_SEC
 }
@@ -1205,6 +1222,7 @@ struct ActiveJob {
     build_output_accepted: bool,
     missing_nar_size: Option<u64>,
     upload_expected_at: Option<Instant>,
+    download_expected_end: Option<Instant>,
     end_reported: bool,
 }
 
@@ -1219,6 +1237,7 @@ impl ActiveJob {
             build_output_accepted: false,
             missing_nar_size: None,
             upload_expected_at: None,
+            download_expected_end: None,
             end_reported: false,
         }
     }
@@ -1655,7 +1674,7 @@ impl JobTracker {
         if let Some(job_id) = ranked.first_job_id.take() {
             let sc = ranked.take_scored_candidate(&job_id)?;
             if self.still_fits(&job_id, caps) {
-                return self.assign_candidate(ranked, &job_id, &sc, caps, local_store);
+                return self.assign_candidate(ranked, &job_id, &sc, caps, local_store, instance);
             }
         }
         let shares = self.project_work_shares(policy, instance);
@@ -1699,6 +1718,7 @@ impl JobTracker {
                     &recomputed_job_score,
                     caps,
                     local_store,
+                    instance,
                 );
             }
         }
@@ -1719,6 +1739,7 @@ impl JobTracker {
         sc: &ScoredCandidate,
         caps: Option<&WorkerCaps>,
         local_store: Option<&WorkerStorePathBloomFilter>,
+        instance: &gradient_pool::score::InstanceContext,
     ) -> Option<Assignment> {
         let record = assignment_record_for(
             job_id,
@@ -1728,11 +1749,13 @@ impl JobTracker {
             ranked.worker_context.clone(),
             ranked.instance_context.clone(),
         );
-        let upload_expected_at = sc
-            .rule_score_breakdown
-            .estimate
-            .as_ref()
+        let estimate = sc.rule_score_breakdown.estimate.as_ref();
+        let upload_expected_at = estimate
             .map(gradient_pool::score::rules::transfer_limit::secs_until_upload)
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+            .and_then(|secs| Instant::now().checked_add(secs));
+        let download_expected_end = estimate
+            .map(|estimate| download_deadline_secs(estimate, instance.storage_backlog_limit_secs))
             .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
             .and_then(|secs| Instant::now().checked_add(secs));
 
@@ -1740,6 +1763,7 @@ impl JobTracker {
             self.assign_pending(&ranked.worker_id, job_id, record, caps, local_store)?;
         if let Some(active) = self.active.get_mut(job_id) {
             active.upload_expected_at = upload_expected_at;
+            active.download_expected_end = download_expected_end;
         }
         Some(assignment)
     }
@@ -2747,6 +2771,10 @@ impl JobTracker {
 
     pub fn active_job_upload_expected_at(&self, job_id: &str) -> Option<Instant> {
         self.active.get(job_id).and_then(|a| a.upload_expected_at)
+    }
+
+    pub fn active_job_download_expected_end(&self, job_id: &str) -> Option<Instant> {
+        self.active.get(job_id).and_then(|a| a.download_expected_end)
     }
 
     pub fn active_eval_job(&self, job_id: &str) -> Option<&PendingEvalJob> {

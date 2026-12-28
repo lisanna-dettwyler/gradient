@@ -119,11 +119,16 @@ impl ScoreRule for TransferLimitRule {
         instance: &InstanceContext,
         estimate: &CandidateEstimate,
     ) -> bool {
+        // A prioritized job or a build request outranks the storage throttle: someone waits for
+        // it and its transfer is small as a rule. The slot holds above still apply to it.
+        if job.prioritized || job.build_request {
+            return false;
+        }
         waits_for_storage_backlog(job, instance, secs_until_upload(&estimate.time))
     }
 
     fn description(&self) -> &'static str {
-        "Holds a build with a larger than average download, or an output over 1 MiB, below the assignment floor while the server's download or upload slots are full. Jobs with local inputs take the slot and the wait bonus releases such a held build. It vetoes a build with a transfer over 1 MiB while the downloads due now, or the uploads due around its own upload, plus its own transfer exceed the storage backlog limit. Once the build has waited ten times the limit, its own transfer no longer counts and it starts as soon as the transfers due fit the limit."
+        "Holds a build with a larger than average download, or an output over 1 MiB, below the assignment floor while the server's download or upload slots are full. Jobs with local inputs take the slot and the wait bonus releases such a held build. It vetoes a build with a transfer over 1 MiB while the downloads due now, or the uploads due around its own upload, plus its own transfer exceed the storage backlog limit. Once the build has waited ten times the limit, its own transfer no longer counts and it starts as soon as the transfers due fit the limit. A prioritized job or a build request is never vetoed by the backlog."
     }
 }
 
@@ -268,6 +273,25 @@ mod tests {
             !vetoed_after(&ctx(&job, 10 * MB), &backlog(60.0, &[(0.0, 70 * MB)]), 0.0),
             "downloads and uploads are judged apart"
         );
+    }
+
+    #[test]
+    fn a_build_request_or_a_prioritized_build_is_not_vetoed_by_the_storage_backlog() {
+        let job = build(Some(0));
+        let over_the_limit = backlog(100.0, &[]);
+        assert!(vetoed_after(&ctx(&job, 50 * MB), &over_the_limit, 0.0));
+
+        let request = JobContext {
+            build_request: true,
+            ..ctx(&job, 50 * MB)
+        };
+        assert!(!vetoed_after(&request, &over_the_limit, 0.0));
+
+        let prioritized = JobContext {
+            prioritized: true,
+            ..ctx(&job, 50 * MB)
+        };
+        assert!(!vetoed_after(&prioritized, &over_the_limit, 0.0));
     }
 
     #[test]
