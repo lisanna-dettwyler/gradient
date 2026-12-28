@@ -476,6 +476,24 @@ const MAX_EVALUATIONS: usize = 64;
 /// How long an exited group keeps answering late build jobs from its state.
 const GROUP_RETENTION: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_GROUP_ERRORS: usize = 16;
+/// Connection-level failures against one node (a copy-back's ssh, or the graph job's ssh master)
+/// after which the node is taken as gone: the outputs built there went with it, so every
+/// copy-back still queued for it fails at once, without a copy slot and without an ssh of its
+/// own, and the server rebuilds the derivations.
+const NODE_GONE_FAILURES: u32 = 2;
+/// How long a gone node stays gone without new evidence: a replacement pod may get the address.
+const NODE_GONE_TTL: Duration = Duration::from_secs(15 * 60);
+/// `ConnectTimeout` of the copy-back's ssh sessions. Without one a dead address costs every
+/// copy-back the kernel's SYN retry time (about two minutes on Linux) in its copy slot.
+const COPY_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// What the copy-backs learnt about one node, keyed by its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeHealth {
+    /// Consecutive connection-level failures; a copy from the node clears them.
+    failures: u32,
+    last_failure: Instant,
+}
 
 #[derive(Default)]
 struct State {
@@ -489,9 +507,55 @@ struct State {
     adhoc: HashMap<String, AdhocBatch>,
     pending_delete: BTreeSet<String>,
     next_group: GroupId,
+    /// Node address -> its connection-level failures.
+    nodes: HashMap<String, NodeHealth>,
 }
 
 impl State {
+    /// A connection-level failure against the node, from `cause`; logs the node's state once per
+    /// step and returns whether this failure declares it gone.
+    fn note_unreachable(&mut self, host: &str, now: Instant, cause: &str) -> bool {
+        let node = node_key(host).to_owned();
+        let health = self.nodes.entry(node.clone()).or_insert(NodeHealth {
+            failures: 0,
+            last_failure: now,
+        });
+        if now.duration_since(health.last_failure) >= NODE_GONE_TTL {
+            health.failures = 0;
+        }
+        health.failures += 1;
+        health.last_failure = now;
+        let failures = health.failures;
+        if failures == NODE_GONE_FAILURES {
+            warn!(
+                node,
+                cause,
+                failures,
+                "node gone: no connection to it; the outputs built there are lost and the server rebuilds their derivations"
+            );
+        } else if failures < NODE_GONE_FAILURES {
+            warn!(node, cause, failures, limit = NODE_GONE_FAILURES, "node unreachable");
+        } else {
+            debug!(node, cause, failures, "node still unreachable");
+        }
+        failures == NODE_GONE_FAILURES
+    }
+
+    /// A copy from the node succeeded: whatever was held against it is forgotten. True when
+    /// something was.
+    fn node_reached(&mut self, host: &str) -> bool {
+        self.nodes
+            .remove(node_key(host))
+            .is_some_and(|health| health.failures > 0)
+    }
+
+    /// How long ago the node was last seen gone, while that evidence is fresh.
+    fn node_gone(&self, host: &str, now: Instant) -> Option<Duration> {
+        let health = self.nodes.get(node_key(host))?;
+        let age = now.duration_since(health.last_failure);
+        (health.failures >= NODE_GONE_FAILURES && age < NODE_GONE_TTL).then_some(age)
+    }
+
     fn record_discovered(&mut self, evaluation: &str, derivations: &[DiscoveredDerivation]) {
         if !self.evaluation_drvs.contains_key(evaluation) {
             self.evaluations.push_back(evaluation.to_owned());
@@ -816,6 +880,13 @@ impl State {
                 host,
                 message,
             } => {
+                /* The node, not the builder, when the error itself says so; a build log's
+                 * last lines, which follow, may mention anything. */
+                if let Some(host) = host.as_deref()
+                    && is_connection_failure(message.lines().next().unwrap_or(""))
+                {
+                    self.note_unreachable(host, Instant::now(), "graph job");
+                }
                 if let Some(record) = self.derivations.get_mut(&drv_path) {
                     if record.failure.is_none() {
                         record.failure = Some(message.clone());
@@ -841,6 +912,11 @@ impl State {
                 }
             }
             GraphEvent::Error { message } => {
+                /* `failed to start SSH master connection to '<host>'`: the graph job lost its
+                 * node; the copy-backs queued for it would each find out the slow way. */
+                if let Some(host) = unreachable_host(&message) {
+                    self.note_unreachable(&host, Instant::now(), "graph job");
+                }
                 if let Some(group) = self.groups.get_mut(&group) {
                     push_error(&mut group.errors, message);
                 }
@@ -1216,17 +1292,64 @@ impl Inner {
     }
 
     async fn copy_back(self: Arc<Self>, copy: CopyBack) {
-        let _slot = self.copy_slots.acquire().await;
-        let _shared = self.store_lock.read().await;
         let drv_path = copy.drv_path.clone();
-        let result = self.copy_outputs(&copy).await;
-        match result {
+        match self.copy_back_in_slot(&copy).await {
             Ok(paths) => {
                 debug!(drv = %drv_path, paths = paths.len(), "outputs copied back");
                 self.state.lock().copied(&drv_path, paths, copy.substituted);
             }
             Err(error) => self.resolve_copy_failure(&drv_path, error).await,
         }
+    }
+
+    /// Copies the outputs within a copy slot, unless their node is gone, and records what the
+    /// attempt says about the node. The slot is released before the failure is resolved: that
+    /// waits for the derivation's failure text and must not hold up the queue.
+    async fn copy_back_in_slot(&self, copy: &CopyBack) -> Result<Vec<String>> {
+        if let Some(error) = self.node_gone_error(copy) {
+            return Err(error);
+        }
+        let _slot = self.copy_slots.acquire().await;
+        /* Declared gone while this copy waited for its slot. */
+        if let Some(error) = self.node_gone_error(copy) {
+            return Err(error);
+        }
+        let _shared = self.store_lock.read().await;
+        let result = self.copy_outputs(copy).await;
+        if let Some(host) = copy.host.as_deref() {
+            match &result {
+                Ok(_) => {
+                    if self.state.lock().node_reached(host) {
+                        info!(node = node_key(host), "node reachable again");
+                    }
+                }
+                Err(error) if is_connection_failure(&format!("{error:#}")) => {
+                    self.state
+                        .lock()
+                        .note_unreachable(host, Instant::now(), "copy-back");
+                }
+                Err(_) => {}
+            }
+        }
+        result
+    }
+
+    /// The failure of a copy-back from a node known to be gone: its outputs went with it.
+    fn node_gone_error(&self, copy: &CopyBack) -> Option<anyhow::Error> {
+        let host = copy.host.as_deref()?;
+        let since = self.state.lock().node_gone(host, Instant::now())?;
+        info!(
+            drv = %copy.drv_path,
+            node = node_key(host),
+            gone_secs = since.as_secs(),
+            "copy-back skipped: the node is gone, the derivation will be rebuilt"
+        );
+        Some(anyhow::anyhow!(
+            "node '{}' is gone (no connection to it for {}s): the outputs of '{}' built there are lost",
+            node_key(host),
+            since.as_secs(),
+            copy.drv_path
+        ))
     }
 
     async fn copy_outputs(&self, copy: &CopyBack) -> Result<Vec<String>> {
@@ -1270,6 +1393,10 @@ impl Inner {
                 "--no-check-sigs",
             ])
             .args(&missing)
+            .env(
+                "NIX_SSHOPTS",
+                ssh_options_with_connect_timeout(std::env::var("NIX_SSHOPTS").ok().as_deref()),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1546,6 +1673,69 @@ pub(crate) fn graph_args(settings: &NshSettings, aggregate: &str) -> Vec<String>
 fn node_of_aggregate_host(host: &str) -> Option<String> {
     let node = host.split(" (job ").next().unwrap_or(host).trim();
     (!node.is_empty()).then(|| node.to_owned())
+}
+
+/// Error texts of a connection the node never answered or dropped: the node is what failed, not
+/// the build, and every other copy from it is about to fail the same way.
+const CONNECTION_FAILURES: [&str; 7] = [
+    "Connection timed out",
+    "No route to host",
+    "Connection refused",
+    "Network is unreachable",
+    "Connection reset by peer",
+    "Could not resolve hostname",
+    "failed to start SSH master connection",
+];
+
+fn is_connection_failure(message: &str) -> bool {
+    CONNECTION_FAILURES
+        .iter()
+        .any(|pattern| message.contains(pattern))
+}
+
+/// `... failed to start SSH master connection to '<host>' ...` -> `<host>`.
+fn unreachable_host(message: &str) -> Option<String> {
+    let rest = message
+        .split("failed to start SSH master connection to '")
+        .nth(1)?;
+    let (host, _) = rest.split_once('\'')?;
+    let host = node_key(host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// The address in a host as the graph job, a failure text or a store URI names it: without a
+/// scheme, a user, a port or a query, so one node is one key however it was named.
+fn node_key(host: &str) -> &str {
+    let host = host.rsplit("://").next().unwrap_or(host);
+    let host = host.split(['/', '?']).next().unwrap_or(host);
+    let host = host.rsplit('@').next().unwrap_or(host).trim();
+    if host.starts_with('[')
+        && let Some(end) = host.find(']')
+    {
+        return &host[..=end];
+    }
+    if let Some((bare, port)) = host.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return bare;
+    }
+    host
+}
+
+/// `NIX_SSHOPTS` of the copy-back's `nix copy`: the worker's own, plus a connect timeout unless
+/// they set one.
+fn ssh_options_with_connect_timeout(current: Option<&str>) -> String {
+    let current = current.unwrap_or("").trim();
+    if current.contains("ConnectTimeout") {
+        return current.to_owned();
+    }
+    let timeout = format!("-o ConnectTimeout={COPY_CONNECT_TIMEOUT_SECS}");
+    if current.is_empty() {
+        timeout
+    } else {
+        format!("{current} {timeout}")
+    }
 }
 
 /// The store to copy a node's outputs from: the node over `ssh-ng://`, unless the activity named
@@ -2002,6 +2192,119 @@ mod tests {
         assert_eq!(never_started[0].drv_path, B);
         assert_eq!(never_started[0].host.as_deref(), Some("node-3"));
         assert!(never_started[0].substituted);
+    }
+
+    #[test]
+    fn connection_level_errors_name_the_node_not_the_build() {
+        for message in [
+            "nix copy from ssh-ng://root@10.0.0.9 exited with exit status: 1: ssh: connect to host 10.0.0.9 port 2222: Connection timed out",
+            "ssh: connect to host 10.0.0.9 port 2222: No route to host",
+            "ssh: connect to host 10.0.0.9 port 2222: Connection refused",
+            "error: failed to start SSH master connection to '10.0.0.9'",
+            "Connection reset by peer",
+        ] {
+            assert!(is_connection_failure(message), "{message}");
+        }
+        for message in [
+            "builder for '/nix/store/x.drv' failed with exit code 1",
+            "don't know how to build these paths: /nix/store/y",
+            "hash mismatch importing path '/nix/store/z'",
+        ] {
+            assert!(!is_connection_failure(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_graph_jobs_ssh_master_error_names_its_node() {
+        assert_eq!(
+            unreachable_host("error: failed to start SSH master connection to '10.0.0.9'").as_deref(),
+            Some("10.0.0.9")
+        );
+        assert_eq!(
+            unreachable_host("failed to start SSH master connection to 'root@node-3:2222'").as_deref(),
+            Some("node-3")
+        );
+        assert_eq!(unreachable_host("builder for '/nix/store/x.drv' failed"), None);
+    }
+
+    #[test]
+    fn one_node_is_one_key_however_it_was_named() {
+        assert_eq!(node_key("10.0.0.9"), "10.0.0.9");
+        assert_eq!(node_key("10.0.0.9:2222"), "10.0.0.9");
+        assert_eq!(node_key("root@10.0.0.9:2222"), "10.0.0.9");
+        assert_eq!(node_key("ssh-ng://root@10.0.0.9:2222"), "10.0.0.9");
+        assert_eq!(node_key("ssh-ng://nix@node-3?remote-program=nix-daemon"), "node-3");
+        assert_eq!(node_key("[fd00::9]:2222"), "[fd00::9]");
+    }
+
+    #[test]
+    fn the_copy_back_ssh_gets_a_connect_timeout_unless_the_worker_set_one() {
+        assert_eq!(ssh_options_with_connect_timeout(None), "-o ConnectTimeout=10");
+        assert_eq!(
+            ssh_options_with_connect_timeout(Some("-o LogLevel=ERROR")),
+            "-o LogLevel=ERROR -o ConnectTimeout=10"
+        );
+        assert_eq!(
+            ssh_options_with_connect_timeout(Some("-o ConnectTimeout=30")),
+            "-o ConnectTimeout=30"
+        );
+    }
+
+    #[test]
+    fn a_second_connection_failure_declares_the_node_gone_until_a_copy_reaches_it() {
+        let mut state = State::default();
+        let now = Instant::now();
+
+        assert!(!state.note_unreachable("10.0.0.9", now, "copy-back"));
+        assert_eq!(state.node_gone("10.0.0.9", now), None);
+        assert!(state.note_unreachable("ssh-ng://root@10.0.0.9:2222", now + Duration::from_secs(5), "graph job"));
+        assert_eq!(
+            state.node_gone("10.0.0.9", now + Duration::from_secs(65)),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(state.node_gone("10.0.0.10", now), None);
+
+        assert!(state.node_reached("10.0.0.9"));
+        assert_eq!(state.node_gone("10.0.0.9", now + Duration::from_secs(65)), None);
+        assert!(!state.node_reached("10.0.0.9"));
+    }
+
+    #[test]
+    fn a_gone_node_is_forgotten_after_the_ttl() {
+        let mut state = State::default();
+        let now = Instant::now();
+        state.note_unreachable("10.0.0.9", now, "copy-back");
+        state.note_unreachable("10.0.0.9", now, "copy-back");
+
+        assert!(state.node_gone("10.0.0.9", now + NODE_GONE_TTL - Duration::from_secs(1)).is_some());
+        assert_eq!(state.node_gone("10.0.0.9", now + NODE_GONE_TTL), None);
+        /* Stale evidence does not carry into the next count. */
+        assert!(!state.note_unreachable("10.0.0.9", now + NODE_GONE_TTL, "copy-back"));
+    }
+
+    #[test]
+    fn the_graph_jobs_ssh_master_errors_count_against_the_node() {
+        let mut state = State::default();
+        let group = state.new_group(vec![A.to_owned()]);
+        state.derivations.insert(A.to_owned(), record(A_OUT, group));
+
+        state.apply(
+            group,
+            GraphEvent::Error {
+                message: "failed to start SSH master connection to '10.0.0.9'".to_owned(),
+            },
+        );
+        state.apply(
+            group,
+            GraphEvent::Failed {
+                drv_path: A.to_owned(),
+                host: Some("ssh-ng://root@10.0.0.9:2222".to_owned()),
+                message: "build of 'a' on 'ssh-ng://root@10.0.0.9:2222' failed: ssh: connect to host 10.0.0.9 port 2222: No route to host".to_owned(),
+            },
+        );
+
+        assert!(state.node_gone("10.0.0.9", Instant::now()).is_some());
+        assert_eq!(state.groups[&group].errors.len(), 1);
     }
 
     #[test]

@@ -396,7 +396,9 @@ pub struct NshArgs {
 
     /// User for the `ssh-ng://` copy-back of built outputs from the cluster node that built them.
     /// An empty string uses the SSH default. SSH options come from `NIX_SSHOPTS` in the
-    /// worker's environment.
+    /// worker's environment, plus a `ConnectTimeout` unless they set one; a node whose
+    /// connections fail twice in a row is taken as gone and its queued copy-backs fail at once
+    /// (the server rebuilds the derivations).
     #[arg(default_value = "")]
     pub ssh_user: String,
 
