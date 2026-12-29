@@ -48,15 +48,14 @@ pub async fn handle_build(
         return;
     }
 
-    if let Err(e) =
-        crate::commands::logstream::stream_eval_logs_while_running(&client, &evaluation, out).await
-    {
-        out.fail(e);
-    }
-
-    let eval = poll_evaluation_until_terminal(&client, &evaluation, None, |_| {})
-        .await
-        .unwrap_or_else(|e| out.fail(e));
+    // Ctrl-C or SIGTERM (a CI cancel or step time limit) aborts the evaluation on the server.
+    let mut interrupted = std::pin::pin!(crate::commands::interrupt::interrupted());
+    let eval = tokio::select! {
+        eval = follow_evaluation_until_terminal(&client, &evaluation, out) => eval,
+        _ = &mut interrupted => {
+            crate::commands::interrupt::abort_evaluation(&client, &evaluation, out).await
+        }
+    };
     if let Some(failure) = failure_message(eval.status, eval.error.as_deref()) {
         out.err(ExitKind::Api, failure);
     }
@@ -74,6 +73,22 @@ pub async fn handle_build(
     crate::commands::build_nix::link_results(&client, &started, &tree, out).await;
     #[cfg(not(feature = "nix"))]
     download_result_dirs(&client, &tree, out).await;
+}
+
+/// Streams the evaluation's logs while it runs, then reads its final state.
+async fn follow_evaluation_until_terminal(
+    client: &connector::Client,
+    evaluation: &str,
+    out: Output,
+) -> connector::api::EvaluationResponse {
+    if let Err(e) =
+        crate::commands::logstream::stream_eval_logs_while_running(client, evaluation, out).await
+    {
+        out.fail(e);
+    }
+    poll_evaluation_until_terminal(client, evaluation, None, |_| {})
+        .await
+        .unwrap_or_else(|e| out.fail(e))
 }
 
 pub(crate) async fn submit_build_request(

@@ -31,6 +31,7 @@ pub mod git_host_connection;
 pub mod live_events;
 pub mod logged_in_user_account_group_commands;
 pub mod logs;
+pub mod interrupt;
 pub mod logstream;
 pub mod mcp;
 pub mod mcp_command_run_decisions;

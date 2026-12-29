@@ -16,13 +16,12 @@ use crate::tui::watch::eval_is_terminal;
 use clap::Args;
 use connector::api::{ExecJobStatus, ExecJobSummary, RunOptions};
 use std::io::IsTerminal;
-use std::process::exit;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_TARGET: &str = ".#default";
 const LAST_MESSAGES_WAIT: Duration = Duration::from_secs(5);
-pub(crate) const INTERRUPTED_EXIT_CODE: i32 = 130;
+pub(crate) use crate::commands::interrupt::INTERRUPTED_EXIT_CODE;
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
@@ -89,13 +88,13 @@ pub async fn handle_run(args: RunArgs, out: Output) {
         run: Some(run_options(&args, wants_terminal)),
     };
     let (client, started) = submit_build_request(params, false, out).await;
-    let mut interrupted = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut interrupted = std::pin::pin!(crate::commands::interrupt::interrupted());
     let evaluation = started.evaluation.to_string();
     out.progress(format!("Evaluation: {evaluation}"));
 
     let jobs = tokio::select! {
         jobs = follow_builds_until_started(&client, &evaluation, out) => jobs,
-        _ = &mut interrupted => abort_evaluation(&client, &evaluation, out).await,
+        _ = &mut interrupted => crate::commands::interrupt::abort_evaluation(&client, &evaluation, out).await,
     };
     if !listeners.is_empty() {
         if jobs.len() > 1 {
@@ -117,14 +116,6 @@ pub async fn handle_run(args: RunArgs, out: Output) {
             run_logs::follow(&client, &evaluation, jobs, interrupted, out).await
         }
     }
-}
-
-async fn abort_evaluation(client: &connector::Client, evaluation: &str, out: Output) -> ! {
-    out.progress(format!("Aborting evaluation {evaluation}..."));
-    if let Err(e) = client.evals().abort(evaluation, false).await {
-        out.progress(format!("Failed to abort evaluation {evaluation}: {e}"));
-    }
-    exit(INTERRUPTED_EXIT_CODE)
 }
 
 #[expect(
