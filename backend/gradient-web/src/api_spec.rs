@@ -448,7 +448,7 @@ fn set_time_fields_to_date_time_local(schema: &mut RefOr<Schema>) {
 pub fn api_spec() -> Result<Spec, SpecError> {
     let limits = BodyLimits::for_spec();
     let api = OpenApiRouter::new()
-        .merge(routes::auth_api(&limits))
+        .merge(routes::auth_api())
         .merge(routes::account_api())
         .merge(routes::browser_session_account_api())
         .merge(routes::optional_api())
@@ -462,7 +462,8 @@ pub fn api_spec() -> Result<Spec, SpecError> {
         .merge(routes::webhook_routes())
         .merge(routes::open_api())
         .merge(routes::public_listing_api())
-        .merge(routes::cache_upload_api(&limits));
+        .merge(routes::cache_upload_api(&limits))
+        .merge(routes::source_upload_api(&limits));
     let mut spec = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .nest("/api/v1", api)
         .merge(routes::proto_api())

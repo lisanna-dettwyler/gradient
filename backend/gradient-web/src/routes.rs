@@ -42,7 +42,7 @@ impl BodyLimits {
     }
 }
 
-pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
+pub(crate) fn auth_api() -> OpenApiRouter<Arc<ServerState>> {
     secured(
         enveloped(
             OpenApiRouter::new()
@@ -315,15 +315,6 @@ pub(crate) fn auth_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
                 ))
                 .routes(routes!(build_requests::dispatch::post_dispatch))
                 .routes(routes!(build_requests::url::post_url))
-                .routes(limited(
-                    routes!(build_requests::source::post_source),
-                    limits.source_upload,
-                ))
-                .routes(limited(
-                    routes!(build_requests::source::source_chunk),
-                    NAR_UPLOAD_CHUNK_LIMIT,
-                ))
-                .routes(routes!(build_requests::source::source_finalize))
                 .routes(routes!(caches::management::get, caches::management::put))
                 .routes(routes!(caches::management::get_cache_name_available))
                 .routes(routes!(
@@ -725,6 +716,27 @@ pub(crate) fn cache_upload_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerS
                 ))
                 .routes(routes!(caches::upload::nar_finalize))
                 .routes(routes!(caches::nars::find_missing_nars)),
+        ),
+        BEARER,
+    )
+}
+
+/// The source upload of `gradient build` and `gradient run`: a NAR in 32 MiB chunks, so one
+/// upload is a few dozen requests in a row, and a CI fan-out sends many uploads under one API
+/// key at once. These routes take the upload tier of the rate limit, not the caller tier.
+pub(crate) fn source_upload_api(limits: &BodyLimits) -> OpenApiRouter<Arc<ServerState>> {
+    secured(
+        enveloped(
+            OpenApiRouter::new()
+                .routes(limited(
+                    routes!(build_requests::source::post_source),
+                    limits.source_upload,
+                ))
+                .routes(limited(
+                    routes!(build_requests::source::source_chunk),
+                    NAR_UPLOAD_CHUNK_LIMIT,
+                ))
+                .routes(routes!(build_requests::source::source_finalize)),
         ),
         BEARER,
     )

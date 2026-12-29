@@ -14,6 +14,7 @@ pub mod audit;
 mod authenticated_nix_grpc_store_routes;
 pub mod authorization;
 pub(crate) mod client_ip;
+mod drain_unread_body;
 pub mod endpoints;
 pub mod error;
 pub mod extractors;
@@ -375,7 +376,7 @@ pub fn create_router_with_scheduler(
     });
 
     let limits = routes::BodyLimits::from_config(&state.config);
-    let (auth_api, _) = routes::auth_api(&limits).split_for_parts();
+    let (auth_api, _) = routes::auth_api().split_for_parts();
     let auth_api = auth_api
         .route_layer(GovernorLayer::new(Arc::clone(&caller_limit)))
         .route_layer(middleware::from_fn_with_state(
@@ -506,6 +507,8 @@ pub fn create_router_with_scheduler(
 
     let proto_limiter = Arc::new(ProtoLimiter::new(state.config.proto.max_connections.get()));
 
+    // Upload routes: their refusals leave only after the request body is read (the layer added
+    // last runs first), so a reverse proxy relays the status instead of a 502 on a closed socket.
     let (cache_upload_api, _) = routes::cache_upload_api(&limits).split_for_parts();
     let cache_upload_api = cache_upload_api
         .route_layer(middleware::from_fn_with_state(
@@ -516,7 +519,27 @@ pub fn create_router_with_scheduler(
             Duration::from_millis(2),
             10_000,
         )?))
-        .route_layer(axum::Extension(authorization::AllowProjectOrCacheKey));
+        .route_layer(axum::Extension(authorization::AllowProjectOrCacheKey))
+        .route_layer(middleware::from_fn(
+            drain_unread_body::drain_unread_body_before_response,
+        ));
+
+    // The source upload of `gradient build` / `gradient run` has the upload tier of the rate
+    // limit: a CI fan-out of one commit sends many chunked uploads under one API key, which the
+    // caller tier refused with 429 in the middle of an upload.
+    let (source_upload_api, _) = routes::source_upload_api(&limits).split_for_parts();
+    let source_upload_api = source_upload_api
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            authorization::authorize,
+        ))
+        .route_layer(GovernorLayer::new(rate_limit(
+            Duration::from_millis(2),
+            10_000,
+        )?))
+        .route_layer(middleware::from_fn(
+            drain_unread_body::drain_unread_body_before_response,
+        ));
 
     let api = api
         .route_layer(GovernorLayer::new(rate_limit(
@@ -524,6 +547,7 @@ pub fn create_router_with_scheduler(
             http.api_request_burst.get(),
         )?))
         .merge(cache_upload_api)
+        .merge(source_upload_api)
         .merge(webhook_routes);
     let api = api.route_layer(axum::middleware::from_fn(metrics::track_http_metrics));
     let api = api.layer(DefaultBodyLimit::max(
