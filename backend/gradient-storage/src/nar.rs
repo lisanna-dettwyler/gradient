@@ -26,7 +26,8 @@ use gradient_types::ids::{CacheId, ProjectId};
 use gradient_util::nix_hash::normalize_nar_hash;
 use gradient_util::telemetry::{GAUGES, STATS};
 use gradient_wire::constants::{
-    BULK_CHUNK_SIZE, MULTIPART_COMPLETE_TIMEOUT, MULTIPART_NAR_BYTES, PRESIGN_TTL, WRITE_STALL_TIMEOUT,
+    BULK_CHUNK_SIZE, MULTIPART_COMPLETE_TIMEOUT, MULTIPART_NAR_BYTES, PRESIGN_TTL,
+    WRITE_STALL_TIMEOUT,
 };
 use harmonia_store_path::StorePath;
 use harmonia_utils_hash::{Algorithm, Context as HashContext};
