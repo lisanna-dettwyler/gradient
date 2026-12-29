@@ -16,3 +16,6 @@ pub const PRESIGN_TTL: Duration = Duration::from_secs(3600);
 /// Multipart uploads keep about two parts in memory and retry each part.
 pub const MULTIPART_NAR_BYTES: u64 = 256 * 1024 * 1024;
 pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Completing a multipart upload moves no bytes; S3 assembles the object, which its documentation
+/// says can take minutes for a large one. A store loaded by many finalizes at once takes longer.
+pub const MULTIPART_COMPLETE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
