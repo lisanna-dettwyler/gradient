@@ -328,7 +328,7 @@ mod source_reuse {
         Mock::given(method("GET"))
             .and(path(LOOKUP_PATH))
             .and(query_param("project", "p"))
-            .and(query_param("claim", "true"))
+            .and(query_param("claim", UPLOAD))
             .and(query_param("wait", "0"))
             .respond_with(lookup("present"))
             .mount(&server)
@@ -355,7 +355,7 @@ mod source_reuse {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(LOOKUP_PATH))
-            .and(query_param("claim", "true"))
+            .and(query_param("claim", UPLOAD))
             .respond_with(lookup("absent"))
             .mount(&server)
             .await;

@@ -73,10 +73,11 @@ runs dozens of such commands on the same tree, so one upload per source is enoug
 - `GET /build-requests/source/by-hash/{hash}?project=<p>` answers `present` with the stored
   path and NAR size while the project still holds that NAR (a record whose NAR the garbage
   collection took is dropped and answers `absent`), `in_flight` while another caller is
-  uploading or finalizing it, or `absent`. `claim=true` marks an absent hash as in flight for
-  the caller, who uploads it next; `wait=<secs>` (at most 60) holds the answer while the
-  upload in flight lasts, and the client asks again until its own bound (the CLI waits five
-  minutes, then uploads).
+  uploading or finalizing it, or `absent`. `claim=<upload id>` (the id the caller stages the
+  NAR under next) marks an absent hash as in flight for that upload; `wait=<secs>` (at most
+  60) holds the answer while the upload in flight lasts, and the client asks again until its
+  own bound (the CLI waits five minutes, then uploads). The callers of a CI fan-out share one
+  API key: an upload is told apart by its id, not by its account.
 - A finalize with `source_hash` in the body and no chunks staged under `{upload}` queues the
   evaluation on the recorded NAR: the same `build-request` task, commit row (`rev`,
   `last_modified`), input overrides and run options as after an upload, and the reply is kept

@@ -95,15 +95,16 @@ impl std::error::Error for SourceUploadError {
 pub struct BuildRequestsApi<'a>(pub(crate) &'a Client);
 
 impl BuildRequestsApi<'_> {
-    /// Asks whether `project` holds the source NAR with the blake3 `hash`. With `claim`, an
-    /// absent hash is marked as in flight for this caller, who uploads it next; `wait` holds
-    /// the answer while another caller's upload of it is in flight (the server caps it at a
-    /// minute). A refused or unanswered request is sent again (see `send_upload`).
+    /// Asks whether `project` holds the source NAR with the blake3 `hash`. With `claim` (the
+    /// upload id this caller stages the NAR under next), an absent hash is marked as in
+    /// flight for that upload; `wait` holds the answer while another caller's upload of it is
+    /// in flight (the server caps it at a minute). A refused or unanswered request is sent
+    /// again (see `send_upload`).
     pub async fn lookup_source(
         &self,
         hash: &str,
         project: &str,
-        claim: bool,
+        claim: Option<&str>,
         wait: Duration,
         on_resend: &(dyn Fn(&UploadResend) + Sync),
     ) -> Result<SourceLookupResponse, ConnectorError> {
@@ -111,15 +112,18 @@ impl BuildRequestsApi<'_> {
         let res = http::send_upload(
             &timer,
             || {
-                Ok(self
+                let request = self
                     .0
                     .authenticated_request_without_time_limit(
                         Method::GET,
                         &["build-requests", "source", "by-hash", hash],
                     )?
                     .query(&[("project", project)])
-                    .query(&[("claim", claim)])
-                    .query(&[("wait", wait.as_secs())]))
+                    .query(&[("wait", wait.as_secs())]);
+                Ok(match claim {
+                    Some(upload) => request.query(&[("claim", upload)]),
+                    None => request,
+                })
             },
             on_resend,
         )
@@ -187,7 +191,7 @@ impl BuildRequestsApi<'_> {
             |resend: &UploadResend| on_event(SourceUploadEvent::LookupResend { resend });
         loop {
             match self
-                .lookup_source(hash, project, true, wait, &on_resend)
+                .lookup_source(hash, project, Some(upload), wait, &on_resend)
                 .await
             {
                 Ok(SourceLookupResponse {

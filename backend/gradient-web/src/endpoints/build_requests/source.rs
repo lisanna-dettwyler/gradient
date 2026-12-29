@@ -29,7 +29,7 @@ use axum::body::Body;
 use axum::extract::{Multipart, State};
 pub use gradient_api_types::{SourceFinalize, SourceLookupResponse, SourceLookupState};
 use gradient_core::ServerState;
-use gradient_core::source_uploads_in_flight::Claim;
+use gradient_core::source_uploads_in_flight::{Claim, Holder};
 use gradient_db::DbContext;
 use gradient_db::chunked_upload_queries::{
     ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches,
@@ -271,10 +271,11 @@ async fn recorded_source_still_stored(
 #[into_params(parameter_in = Query)]
 pub struct SourceLookupQuery {
     pub project: String,
-    /// With `true`, an absent source is marked as in flight for this caller, who uploads it
-    /// next; other callers' lookups then answer `in_flight` until that upload is finalized.
+    /// The upload id this caller stages the NAR under next (`<hash>-<nonce>`): an absent
+    /// source is then marked as in flight for it, and other callers' lookups answer
+    /// `in_flight` until that upload is finalized. A caller's own claim is renewed.
     #[serde(default)]
-    pub claim: bool,
+    pub claim: Option<String>,
     /// Seconds to wait for an upload in flight to end, at most 60; the answer is `in_flight`
     /// when it has not ended by then.
     #[serde(default)]
@@ -287,7 +288,7 @@ pub struct SourceLookupQuery {
     operation_id = "getBuildRequestSourceByHash",
     tag = "build-requests",
     summary = "Ask whether the project already holds a source NAR, by its blake3 hash",
-    description = "A client that packed its source NAR asks here before it uploads.\n`present`: a build request was finalized from this NAR, and the project still holds it; finalize with `source_hash` under a fresh upload id and upload nothing.\n`in_flight`: another caller is uploading or finalizing this NAR; ask again with `wait`, or upload.\n`absent`: upload the NAR. With `claim`, the hash is marked as in flight for this caller on `absent`.\nThe hash is the server's own blake3 of the NAR it stored at an earlier finalize; a record whose NAR is gone answers `absent`.\nUse `triggerEvaluation` on `project`.",
+    description = "A client that packed its source NAR asks here before it uploads.\n`present`: a build request was finalized from this NAR, and the project still holds it; finalize with `source_hash` under a fresh upload id and upload nothing.\n`in_flight`: another caller is uploading or finalizing this NAR; ask again with `wait`, or upload.\n`absent`: upload the NAR. With `claim` (the caller's upload id), the hash is marked as in flight for that upload on `absent`; the callers of a CI fan-out share one API key and are told apart by their upload ids.\nThe hash is the server's own blake3 of the NAR it stored at an earlier finalize; a record whose NAR is gone answers `absent`.\nUse `triggerEvaluation` on `project`.",
     params(("hash" = String, Path), SourceLookupQuery),
     responses((status = OK, description = "Whether the project holds the source NAR", body = SourceLookupResponse), WebError)
 )]
@@ -313,7 +314,16 @@ pub async fn source_lookup(
     )
     .await?;
 
-    let owner = upload_owner(&sender);
+    let holder = query
+        .claim
+        .map(|upload| {
+            require_safe_upload_id(&upload)?;
+            Ok::<_, WebError>(Holder {
+                owner: upload_owner(&sender),
+                upload,
+            })
+        })
+        .transpose()?;
     let project_id = project.id.into_inner();
     let in_flight = &state.memory.source_uploads_in_flight;
     let deadline =
@@ -327,10 +337,9 @@ pub async fn source_lookup(
             }));
         }
         let ended = in_flight.changed();
-        let busy = if query.claim {
-            in_flight.claim(project_id, &hash, owner) == Claim::InFlight
-        } else {
-            in_flight.is_in_flight(project_id, &hash)
+        let busy = match &holder {
+            Some(holder) => in_flight.claim(project_id, &hash, holder) == Claim::InFlight,
+            None => in_flight.is_in_flight(project_id, &hash),
         };
         if !busy {
             return Ok(ok_json(SourceLookupResponse {
@@ -396,11 +405,14 @@ pub async fn source_chunk(
     let key = source_upload_key(&sender, &upload);
     if let Some(hash) = content_hash_of_upload_id(&upload) {
         // Other callers asking for this source wait for this upload instead of sending it too.
-        state.memory.source_uploads_in_flight.chunk_arrived(
-            project.id.into_inner(),
-            hash,
-            key.owner,
-        );
+        let holder = Holder {
+            owner: key.owner,
+            upload: upload.clone(),
+        };
+        state
+            .memory
+            .source_uploads_in_flight
+            .chunk_arrived(project.id.into_inner(), hash, &holder);
     }
     let staged = find_chunked_upload(&state.web_db, key)
         .await?
@@ -520,12 +532,16 @@ pub async fn source_finalize(
     // A finalize refused before it runs ends the upload in flight at once: the callers waiting
     // for this source upload it themselves instead of waiting for the registry's timeout.
     let claimed_hash = content_hash_of_upload_id(&upload).map(str::to_owned);
+    let holder = Holder {
+        owner,
+        upload: upload.clone(),
+    };
     let refused = |error: WebError| {
         if let Some(hash) = &claimed_hash {
             state
                 .memory
                 .source_uploads_in_flight
-                .ended(project_id, hash, owner);
+                .ended(project_id, hash, &holder);
         }
         error
     };
@@ -573,7 +589,7 @@ pub async fn source_finalize(
             return Err(not_staged().into());
         }
         if let Some(hash) = &claimed_hash {
-            in_flight.finalizing(project_id, hash, owner);
+            in_flight.finalizing(project_id, hash, &holder);
         }
         let response = finalize_build_request(
             &db,
@@ -595,7 +611,7 @@ pub async fn source_finalize(
         }
         if let Some(hash) = &claimed_hash {
             // The waiting callers find the record now, or upload after a failed finalize.
-            in_flight.ended(project_id, hash, owner);
+            in_flight.ended(project_id, hash, &holder);
         }
         response
     })

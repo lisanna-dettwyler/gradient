@@ -5,10 +5,12 @@
  */
 
 //! Source uploads in progress, by project and NAR content hash. A CI fan-out starts dozens of
-//! `gradient build` calls on one checkout at once; each packs the same NAR. The first caller
-//! that asks for the hash claims it and uploads, the others see the upload in flight, wait for
-//! its finalize and build from the recorded source. The registry is in memory per server
-//! instance, like the kept finalize replies: a restart forgets it, and the callers upload.
+//! `gradient build` calls on one checkout at once, all under one API key; each packs the same
+//! NAR. The first caller that asks for the hash claims it and uploads, the others see the upload
+//! in flight, wait for its finalize and build from the recorded source. A caller is its account
+//! plus the upload id it chose (with a nonce per call), so the steps under one key are told
+//! apart. The registry is in memory per server instance, like the kept finalize replies: a
+//! restart forgets it, and the callers upload.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -33,9 +35,17 @@ pub struct InFlightSourceUploads {
     changed: Notify,
 }
 
+/// The caller of one source upload: its account (user, API key or exec job) and the upload id
+/// it chose, `<hash>-<nonce>`, since the steps of a CI fan-out share one API key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub owner: Uuid,
+    pub upload: String,
+}
+
 #[derive(Debug, Clone)]
 struct InFlight {
-    owner: Uuid,
+    holder: Holder,
     stage: Stage,
     since: Instant,
 }
@@ -66,24 +76,24 @@ pub enum Claim {
 }
 
 impl InFlightSourceUploads {
-    /// Marks the source `hash` of `project` as in flight for `owner`, unless another caller's
+    /// Marks the source `hash` of `project` as in flight for `holder`, unless another caller's
     /// upload of it is in flight. A caller's own earlier claim is renewed.
-    pub fn claim(&self, project: Uuid, hash: &str, owner: Uuid) -> Claim {
-        self.claim_at(project, hash, owner, Instant::now())
+    pub fn claim(&self, project: Uuid, hash: &str, holder: &Holder) -> Claim {
+        self.claim_at(project, hash, holder, Instant::now())
     }
 
-    fn claim_at(&self, project: Uuid, hash: &str, owner: Uuid, now: Instant) -> Claim {
+    fn claim_at(&self, project: Uuid, hash: &str, holder: &Holder, now: Instant) -> Claim {
         let mut uploads = self.lock();
         let key = (project, hash.to_owned());
         match uploads.get(&key) {
-            Some(in_flight) if in_flight.owner != owner && !in_flight.expired(now) => {
+            Some(in_flight) if in_flight.holder != *holder && !in_flight.expired(now) => {
                 Claim::InFlight
             }
             _ => {
                 uploads.insert(
                     key,
                     InFlight {
-                        owner,
+                        holder: holder.clone(),
                         stage: Stage::Claimed,
                         since: now,
                     },
@@ -93,23 +103,24 @@ impl InFlightSourceUploads {
         }
     }
 
-    /// A chunk of `owner`'s upload of `hash` arrived: the upload is in flight and alive. Another
-    /// caller's live upload keeps the hash; this upload then runs beside it, unannounced.
-    pub fn chunk_arrived(&self, project: Uuid, hash: &str, owner: Uuid) {
-        self.advance(project, hash, owner, Stage::Uploading, Instant::now());
+    /// A chunk of `holder`'s upload of `hash` arrived: the upload is in flight and alive.
+    /// Another caller's live upload keeps the hash; this upload then runs beside it,
+    /// unannounced.
+    pub fn chunk_arrived(&self, project: Uuid, hash: &str, holder: &Holder) {
+        self.advance(project, hash, holder, Stage::Uploading, Instant::now());
     }
 
-    /// `owner` finalizes its upload of `hash`: the waiting callers get the recorded source
+    /// `holder` finalizes its upload of `hash`: the waiting callers get the recorded source
     /// when it ends well, or upload themselves after [`Self::ended`].
-    pub fn finalizing(&self, project: Uuid, hash: &str, owner: Uuid) {
-        self.advance(project, hash, owner, Stage::Finalizing, Instant::now());
+    pub fn finalizing(&self, project: Uuid, hash: &str, holder: &Holder) {
+        self.advance(project, hash, holder, Stage::Finalizing, Instant::now());
     }
 
-    fn advance(&self, project: Uuid, hash: &str, owner: Uuid, stage: Stage, now: Instant) {
+    fn advance(&self, project: Uuid, hash: &str, holder: &Holder, stage: Stage, now: Instant) {
         let mut uploads = self.lock();
         let key = (project, hash.to_owned());
         if let Some(in_flight) = uploads.get(&key)
-            && in_flight.owner != owner
+            && in_flight.holder != *holder
             && !in_flight.expired(now)
         {
             return;
@@ -117,21 +128,21 @@ impl InFlightSourceUploads {
         uploads.insert(
             key,
             InFlight {
-                owner,
+                holder: holder.clone(),
                 stage,
                 since: now,
             },
         );
     }
 
-    /// `owner`'s upload of `hash` ended, well or not: the callers waiting for it look at the
+    /// `holder`'s upload of `hash` ended, well or not: the callers waiting for it look at the
     /// recorded sources again.
-    pub fn ended(&self, project: Uuid, hash: &str, owner: Uuid) {
+    pub fn ended(&self, project: Uuid, hash: &str, holder: &Holder) {
         let mut uploads = self.lock();
         let key = (project, hash.to_owned());
         if uploads
             .get(&key)
-            .is_some_and(|in_flight| in_flight.owner == owner)
+            .is_some_and(|in_flight| in_flight.holder == *holder)
         {
             uploads.remove(&key);
         }
@@ -171,30 +182,56 @@ mod tests {
         Uuid::from_u128(1)
     }
 
-    fn first() -> Uuid {
-        Uuid::from_u128(10)
+    /// The first step of a CI fan-out: the shared API key and its own upload id.
+    fn first() -> Holder {
+        Holder {
+            owner: Uuid::from_u128(10),
+            upload: format!("{HASH}-first"),
+        }
     }
 
-    fn second() -> Uuid {
-        Uuid::from_u128(20)
+    /// The second step under the same key, with another nonce.
+    fn second() -> Holder {
+        Holder {
+            owner: Uuid::from_u128(10),
+            upload: format!("{HASH}-second"),
+        }
     }
 
     #[test]
     fn the_first_caller_claims_the_hash_and_the_second_sees_it_in_flight() {
         let uploads = InFlightSourceUploads::default();
         assert!(!uploads.is_in_flight(project(), HASH));
-        assert_eq!(uploads.claim(project(), HASH, first()), Claim::Claimed);
-        assert_eq!(uploads.claim(project(), HASH, second()), Claim::InFlight);
-        assert_eq!(uploads.claim(project(), HASH, first()), Claim::Claimed);
+        assert_eq!(uploads.claim(project(), HASH, &first()), Claim::Claimed);
+        assert_eq!(uploads.claim(project(), HASH, &second()), Claim::InFlight);
+        assert_eq!(
+            uploads.claim(project(), HASH, &first()),
+            Claim::Claimed,
+            "a caller renews its own claim"
+        );
         assert!(uploads.is_in_flight(project(), HASH));
+    }
+
+    #[test]
+    fn the_same_upload_id_under_another_account_is_another_caller() {
+        let uploads = InFlightSourceUploads::default();
+        uploads.claim(project(), HASH, &first());
+        let other_account = Holder {
+            owner: Uuid::from_u128(11),
+            ..first()
+        };
+        assert_eq!(
+            uploads.claim(project(), HASH, &other_account),
+            Claim::InFlight
+        );
     }
 
     #[test]
     fn the_hash_is_scoped_to_the_project() {
         let uploads = InFlightSourceUploads::default();
-        assert_eq!(uploads.claim(project(), HASH, first()), Claim::Claimed);
+        assert_eq!(uploads.claim(project(), HASH, &first()), Claim::Claimed);
         assert_eq!(
-            uploads.claim(Uuid::from_u128(2), HASH, second()),
+            uploads.claim(Uuid::from_u128(2), HASH, &second()),
             Claim::Claimed
         );
     }
@@ -202,33 +239,33 @@ mod tests {
     #[test]
     fn an_upload_that_ended_frees_the_hash() {
         let uploads = InFlightSourceUploads::default();
-        uploads.claim(project(), HASH, first());
-        uploads.chunk_arrived(project(), HASH, first());
-        uploads.finalizing(project(), HASH, first());
-        uploads.ended(project(), HASH, second());
+        uploads.claim(project(), HASH, &first());
+        uploads.chunk_arrived(project(), HASH, &first());
+        uploads.finalizing(project(), HASH, &first());
+        uploads.ended(project(), HASH, &second());
         assert!(
             uploads.is_in_flight(project(), HASH),
             "another caller cannot end it"
         );
-        uploads.ended(project(), HASH, first());
+        uploads.ended(project(), HASH, &first());
         assert!(!uploads.is_in_flight(project(), HASH));
-        assert_eq!(uploads.claim(project(), HASH, second()), Claim::Claimed);
+        assert_eq!(uploads.claim(project(), HASH, &second()), Claim::Claimed);
     }
 
     #[test]
     fn a_claim_without_a_chunk_expires_sooner_than_an_upload_between_chunks() {
         let uploads = InFlightSourceUploads::default();
         let start = Instant::now();
-        uploads.claim_at(project(), HASH, first(), start);
+        uploads.claim_at(project(), HASH, &first(), start);
         assert!(uploads.is_in_flight_at(project(), HASH, start + Duration::from_secs(29)));
         assert!(!uploads.is_in_flight_at(project(), HASH, start + Duration::from_secs(31)));
 
-        uploads.claim_at(project(), HASH, first(), start);
-        uploads.advance(project(), HASH, first(), Stage::Uploading, start);
+        uploads.claim_at(project(), HASH, &first(), start);
+        uploads.advance(project(), HASH, &first(), Stage::Uploading, start);
         assert!(uploads.is_in_flight_at(project(), HASH, start + Duration::from_secs(119)));
         assert!(!uploads.is_in_flight_at(project(), HASH, start + Duration::from_secs(121)));
         assert_eq!(
-            uploads.claim_at(project(), HASH, second(), start + Duration::from_secs(121)),
+            uploads.claim_at(project(), HASH, &second(), start + Duration::from_secs(121)),
             Claim::Claimed
         );
     }
@@ -237,11 +274,11 @@ mod tests {
     fn a_dead_uploader_loses_the_hash_to_the_next_chunk_or_claim() {
         let uploads = InFlightSourceUploads::default();
         let start = Instant::now();
-        uploads.advance(project(), HASH, first(), Stage::Uploading, start);
+        uploads.advance(project(), HASH, &first(), Stage::Uploading, start);
         let later = start + Duration::from_secs(200);
-        uploads.advance(project(), HASH, second(), Stage::Uploading, later);
+        uploads.advance(project(), HASH, &second(), Stage::Uploading, later);
         assert_eq!(
-            uploads.claim_at(project(), HASH, first(), later),
+            uploads.claim_at(project(), HASH, &first(), later),
             Claim::InFlight,
             "the second caller's upload holds the hash now"
         );
@@ -251,7 +288,7 @@ mod tests {
     fn a_finalize_that_never_reported_its_end_expires() {
         let uploads = InFlightSourceUploads::default();
         let start = Instant::now();
-        uploads.advance(project(), HASH, first(), Stage::Finalizing, start);
+        uploads.advance(project(), HASH, &first(), Stage::Finalizing, start);
         assert!(uploads.is_in_flight_at(project(), HASH, start + Duration::from_secs(14 * 60)));
         assert!(!uploads.is_in_flight_at(project(), HASH, start + Duration::from_secs(16 * 60)));
     }
@@ -259,7 +296,7 @@ mod tests {
     #[tokio::test]
     async fn a_waiter_wakes_when_the_upload_ends() {
         let uploads = InFlightSourceUploads::default();
-        uploads.claim(project(), HASH, first());
+        uploads.claim(project(), HASH, &first());
         let waiter = async {
             let changed = uploads.changed();
             assert!(uploads.is_in_flight(project(), HASH));
@@ -268,7 +305,7 @@ mod tests {
         };
         let ender = async {
             tokio::task::yield_now().await;
-            uploads.ended(project(), HASH, first());
+            uploads.ended(project(), HASH, &first());
         };
         let (still_in_flight, ()) = tokio::join!(waiter, ender);
         assert!(!still_in_flight);

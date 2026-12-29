@@ -167,7 +167,7 @@ async fn a_build_request_of_a_source_the_project_holds_uploads_nothing() {
     assert!(store_path.ends_with("-source"), "{store_path}");
     assert_eq!(found["nar_size"], NAR.len());
     assert_eq!(
-        lookup(&instance, &hash, "&claim=true&wait=5").await["state"],
+        lookup(&instance, &hash, &format!("&claim={hash}-second&wait=5")).await["state"],
         "present",
         "the finalize ended the upload in flight"
     );
@@ -285,31 +285,43 @@ async fn a_record_whose_nar_is_gone_is_dropped_and_the_source_is_uploaded_again(
 }
 
 #[tokio::test]
-async fn a_claimed_hash_is_in_flight_for_other_lookups_until_it_expires_or_ends() {
+async fn a_claimed_hash_is_in_flight_for_the_other_steps_under_the_same_account() {
     let instance = instance().await;
     let hash = hash();
+    let (claimed, other) = (format!("{hash}-claimed"), format!("{hash}-other"));
 
     assert_eq!(
-        lookup(&instance, &hash, "&claim=true").await["state"],
+        lookup(&instance, &hash, &format!("&claim={claimed}")).await["state"],
         "absent",
-        "the first caller claims the hash"
+        "the first step claims the hash"
     );
-    // the same caller's own lookup renews its claim; the registry answers in flight to a
-    // lookup without a claim
+    assert_eq!(
+        lookup(&instance, &hash, &format!("&claim={other}")).await["state"],
+        "in_flight",
+        "another step under the same account waits"
+    );
     assert_eq!(lookup(&instance, &hash, "").await["state"], "in_flight");
     assert_eq!(
-        lookup(&instance, &hash, "&wait=1").await["state"],
+        lookup(&instance, &hash, &format!("&claim={other}&wait=1")).await["state"],
         "in_flight",
         "a wait that runs out answers in flight"
     );
+    assert_eq!(
+        lookup(&instance, &hash, &format!("&claim={claimed}")).await["state"],
+        "absent",
+        "the first step renews its own claim"
+    );
 
-    let upload = format!("{hash}-claimed");
-    put_chunk(&instance, &upload).await;
-    finalize(&instance, &upload, serde_json::json!({ "target": "x" }))
+    put_chunk(&instance, &claimed).await;
+    assert_eq!(
+        lookup(&instance, &hash, &format!("&claim={other}")).await["state"],
+        "in_flight"
+    );
+    finalize(&instance, &claimed, serde_json::json!({ "target": "x" }))
         .await
         .assert_status_ok();
     assert_eq!(
-        lookup(&instance, &hash, "&wait=1").await["state"],
+        lookup(&instance, &hash, &format!("&claim={other}&wait=1")).await["state"],
         "present"
     );
 
