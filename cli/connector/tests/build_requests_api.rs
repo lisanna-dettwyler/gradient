@@ -297,7 +297,7 @@ mod source_reuse {
                 UPLOAD,
                 "p",
                 HASH,
-                Bytes::from_static(&[1, 2, 3]),
+                || Bytes::from_static(&[1, 2, 3]),
                 reuse,
                 &|event| {
                     events.lock().expect("the event list").push(match event {

@@ -5,6 +5,7 @@
  */
 
 use crate::commands::build::{BuildParams, Checkout, TrackedFile, input_overrides_to_body};
+use crate::commands::source_nar::{NarDigest, PackError, digest_source_nar, write_source_nar};
 use crate::error::{CliError, FileAction};
 use crate::output::{ExitKind, Output};
 use connector::ConnectorError;
@@ -13,8 +14,6 @@ use connector::api::{BaseCommitRequest, DispatchResponse, SourceFinalize};
 use connector::build_requests::{
     SourceReuse, SourceSubmission, SourceUploadError, SourceUploadEvent,
 };
-use futures::StreamExt as _;
-use harmonia_file_nar::NarByteStream;
 use rand::distr::{Alphanumeric, SampleString};
 use std::ffi::OsStr;
 use std::time::Duration;
@@ -32,8 +31,8 @@ pub(crate) struct SourceIdentity {
     pub(crate) checkout: Checkout,
 }
 
-/// The NAR is packed with the same serialiser the server is using. The store path then matches the
-/// server's.
+/// The NAR is packed in the format of the serialiser the server is using. The store path then
+/// matches the server's.
 pub(crate) async fn start_via_nar(
     client: &connector::Client,
     project: &str,
@@ -47,33 +46,11 @@ pub(crate) async fn start_via_nar(
         base: source,
         checkout,
     } = identity;
-    let staging = tempfile::tempdir()
-        .unwrap_or_else(|e| out.err(ExitKind::Api, format!("Failed to create temp dir: {}", e)));
-
-    for entry in entries {
-        let dest = staging.path().join(&entry.path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .unwrap_or_else(|e| out.fail(CliError::file(FileAction::Stage, &entry.path, e)));
-        }
-        // A symlink is staged as a symlink (the NAR then holds the link, as git does); a
-        // file is copied with its mode, so the executable bit survives.
-        match &entry.link_target {
-            Some(target) => std::os::unix::fs::symlink(target, &dest),
-            None => std::fs::copy(&entry.abs, &dest).map(|_| ()),
-        }
-        .unwrap_or_else(|e| out.fail(CliError::file(FileAction::Stage, &entry.path, e)));
-    }
-
-    let mut stream = NarByteStream::new(staging.path().to_path_buf());
-    let mut nar = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.unwrap_or_else(|e| out.err(ExitKind::Api, format!("Failed to pack NAR: {}", e)));
-        nar.extend_from_slice(&chunk);
-    }
-
-    let nar_len = nar.len();
+    // Pass one reads the tracked files where they are and keeps the NAR's size and hash only:
+    // a source the server holds, or that another caller is uploading, never has to be held
+    // here. Only the call that uploads packs the NAR into memory.
+    let digest = digest_source_nar(entries).unwrap_or_else(|e| fail_pack(e, &out));
+    let nar_len = usize::try_from(digest.len).unwrap_or(usize::MAX);
     let file_count = entries.len();
 
     if !quiet {
@@ -89,10 +66,10 @@ pub(crate) async fn start_via_nar(
     // one chunk and every other caller reported a stalled upload. A nonce per call keeps the
     // staged uploads apart; the hash in front of it tells the server which source the upload
     // carries, so the other callers wait for it instead of uploading the same NAR.
-    let hash = blake3::hash(&nar).to_hex().to_string();
+    let hash = digest.hash.clone();
     let nonce = Alphanumeric.sample_string(&mut rand::rng(), 16);
     let upload = format!("{hash}-{nonce}");
-    let nar = bytes::Bytes::from(nar);
+    let nar = || pack_source_nar(entries, &digest, &out);
     let requests = client.build_requests();
     let reuse = source_reuse(std::env::var_os(SOURCE_UPLOAD_ENV).as_deref());
     if reuse == SourceReuse::Never {
@@ -102,7 +79,7 @@ pub(crate) async fn start_via_nar(
     }
     let on_event = |event: SourceUploadEvent<'_>| report_source_upload_event(event, &out);
     let submission = requests
-        .reuse_or_upload_source(&upload, project, &hash, nar.clone(), reuse, &on_event)
+        .reuse_or_upload_source(&upload, project, &hash, nar, reuse, &on_event)
         .await
         .unwrap_or_else(|e| fail_source_upload(e, nar_len, file_count, project, &out));
     let source_hash = match submission {
@@ -138,7 +115,7 @@ pub(crate) async fn start_via_nar(
         // the NAR): upload after all.
         out.progress("The server no longer holds the recorded source NAR: uploading it.");
         requests
-            .upload_source_nar(&upload, project, nar.clone(), &on_event)
+            .upload_source_nar(&upload, project, nar(), &on_event)
             .await
             .unwrap_or_else(|e| fail_source_upload(e, nar_len, file_count, project, &out));
         result = finalize(body(&checkout, None)).await;
@@ -176,6 +153,25 @@ pub(crate) async fn start_via_nar(
             upload_error_message(&e, nar_len, file_count, project),
         ),
     }
+}
+
+/// The source NAR in memory, for the call that uploads it. The tracked files are read a
+/// second time: a NAR that no longer is the one announced by `digest` means the working tree
+/// changed in between, and the evaluation would not be of the tree the command started on.
+fn pack_source_nar(entries: &[TrackedFile], digest: &NarDigest, out: &Output) -> bytes::Bytes {
+    let mut nar = Vec::with_capacity(usize::try_from(digest.len).unwrap_or(0));
+    write_source_nar(entries, &mut nar).unwrap_or_else(|e| fail_pack(e, out));
+    if nar.len() as u64 != digest.len || blake3::hash(&nar).to_hex().as_str() != digest.hash {
+        out.err(
+            ExitKind::Api,
+            "The tracked files changed while the source was packed. Run the command again once the working tree is at rest.",
+        );
+    }
+    bytes::Bytes::from(nar)
+}
+
+fn fail_pack<T>(error: PackError, out: &Output) -> T {
+    out.fail(CliError::file(FileAction::Read, error.path, error.reason))
 }
 
 /// Whether `GRADIENT_SOURCE_UPLOAD` turns the reuse of a source the server holds off.

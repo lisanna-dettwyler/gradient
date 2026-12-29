@@ -16,7 +16,6 @@ pub enum FileAction {
     Create,
     Read,
     Write,
-    Stage,
 }
 
 impl Display for FileAction {
@@ -25,7 +24,6 @@ impl Display for FileAction {
             Self::Create => "create",
             Self::Read => "read",
             Self::Write => "write",
-            Self::Stage => "stage",
         })
     }
 }

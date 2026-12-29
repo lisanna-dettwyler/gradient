@@ -165,20 +165,21 @@ impl BuildRequestsApi<'_> {
 
     /// Gets the source NAR with the blake3 `hash` to the project with one upload at most:
     /// a NAR the project holds is reused, an upload in flight by another caller is waited
-    /// for (up to the bound in `reuse`), otherwise `nar` is staged under `upload`. A server
+    /// for (up to the bound in `reuse`), otherwise `nar` is called for the bytes, which are
+    /// staged under `upload`: a caller that does not upload never holds the NAR. A server
     /// without the lookup, or a lookup that fails, means an upload as before.
     pub async fn reuse_or_upload_source(
         &self,
         upload: &str,
         project: &str,
         hash: &str,
-        nar: Bytes,
+        nar: impl FnOnce() -> Bytes,
         reuse: SourceReuse,
         on_event: &(dyn Fn(SourceUploadEvent<'_>) + Sync),
     ) -> Result<SourceSubmission, SourceUploadError> {
         let bound = match reuse {
             SourceReuse::Never => {
-                self.upload_source_nar(upload, project, nar, on_event)
+                self.upload_source_nar(upload, project, nar(), on_event)
                     .await?;
                 return Ok(SourceSubmission::Uploaded);
             }
@@ -247,7 +248,7 @@ impl BuildRequestsApi<'_> {
                 }
             }
         }
-        self.upload_source_nar(upload, project, nar, on_event)
+        self.upload_source_nar(upload, project, nar(), on_event)
             .await?;
         Ok(SourceSubmission::Uploaded)
     }
