@@ -107,6 +107,13 @@ impl Client {
         http::TransferNoProgressTimer::new(UPLOAD_COMPLETE_TIMEOUT)
     }
 
+    /// For one chunk of a staged upload: the server reads no body while it waits up to 30 s for
+    /// one of its upload places, and a loaded object store slows the read after that, so the
+    /// idle limit sits well above that wait; a chunk that still stalls is sent again.
+    pub(crate) fn upload_chunk_no_progress_timer(&self) -> http::TransferNoProgressTimer {
+        http::TransferNoProgressTimer::new(UPLOAD_CHUNK_STALL_TIMEOUT.max(self.timeout()))
+    }
+
     pub(crate) fn transfer_no_progress_timer(&self) -> http::TransferNoProgressTimer {
         http::TransferNoProgressTimer::new(self.timeout())
     }
@@ -226,6 +233,7 @@ impl Client {
 }
 
 const UPLOAD_COMPLETE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const UPLOAD_CHUNK_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 pub struct ClientBuilder {

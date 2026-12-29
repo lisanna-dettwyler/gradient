@@ -111,9 +111,13 @@ pub(crate) async fn json_lines<T: DeserializeOwned + Send + 'static>(
 /// `0`. The rate limit answers before it reads the body, and a reverse proxy in front of the
 /// server turns that early close into a `502` for the client, so a `502` or `504` is resent the
 /// same way, as is a transport error with no response at all (the connection reset or closed
-/// mid-body). Every attempt builds the same request again: a chunk is sent at the same offset.
-/// Wait times over one minute, or [`ATTEMPTS`] failures, return the last response or error; any
-/// other status returns at once, so a staged upload that no longer exists (`404`) ends the loop.
+/// mid-body), and a transfer that made no progress for the timer's idle limit (the server
+/// waits for an upload place or for its object store before it reads the body). A `500` is
+/// resent too: a chunk is idempotent at its offset, and a finalize that failed in the object
+/// store restored the staged upload, while one that got through keeps its reply for a repeat.
+/// Every attempt builds the same request again: a chunk is sent at the same offset. Wait times
+/// over one minute, or [`ATTEMPTS`] failures, return the last response or error; any other
+/// status returns at once, so a staged upload that no longer exists (`404`) ends the loop.
 pub(crate) async fn send_upload(
     timer: &TransferNoProgressTimer,
     build: impl Fn() -> Result<RequestBuilder, ConnectorError>,
@@ -134,6 +138,7 @@ pub(crate) async fn send_upload(
                         | reqwest::StatusCode::TOO_MANY_REQUESTS
                         | reqwest::StatusCode::BAD_GATEWAY
                         | reqwest::StatusCode::GATEWAY_TIMEOUT
+                        | reqwest::StatusCode::INTERNAL_SERVER_ERROR
                 );
                 let retry_after = resp
                     .headers()
@@ -152,7 +157,12 @@ pub(crate) async fn send_upload(
                     reason,
                 )
             }
-            Err(ConnectorError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+            Err(ConnectorError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 let reason = format!("no reply: {e}");
                 (
                     Err(ConnectorError::Io(e)),

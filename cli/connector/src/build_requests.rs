@@ -20,7 +20,7 @@ impl BuildRequestsApi<'_> {
         chunk: Bytes,
         on_resend: &(dyn Fn(&UploadResend) + Sync),
     ) -> Result<u64, ConnectorError> {
-        let timer = self.0.transfer_no_progress_timer();
+        let timer = self.0.upload_chunk_no_progress_timer();
         let res = http::send_upload(
             &timer,
             || {

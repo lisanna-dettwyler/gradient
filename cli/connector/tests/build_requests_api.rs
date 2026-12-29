@@ -214,3 +214,26 @@ async fn a_server_that_asks_for_a_long_wait_ends_the_upload() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn a_500_from_a_loaded_object_store_is_sent_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(CHUNK_PATH))
+        .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+            "error": true, "message": "Internal server error"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(CHUNK_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": false, "message": { "received": 3 }
+        })))
+        .mount(&server)
+        .await;
+
+    assert_eq!(upload_chunk(&server).await.unwrap(), 3);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
