@@ -545,6 +545,46 @@
   },
   {
     "group": "http",
+    "field": "caller_requests_per_second",
+    "flag": "http-caller-requests-per-second",
+    "env": "GRADIENT_HTTP_CALLER_REQUESTS_PER_SECOND",
+    "type": "NonZeroU32",
+    "description": "Sustained requests per second one caller can make to the API: an account with all its\nsessions and API keys together, a project or cache API key, an exec job, or the client IP\nof a visitor without credentials. A `gradient build` that follows its evaluation sends\nabout one request per second, so a CI fan-out of N concurrent jobs on one API key needs\nabout N requests per second here.",
+    "default": "5",
+    "values": []
+  },
+  {
+    "group": "http",
+    "field": "caller_request_burst",
+    "flag": "http-caller-request-burst",
+    "env": "GRADIENT_HTTP_CALLER_REQUEST_BURST",
+    "type": "NonZeroU32",
+    "description": "Requests one caller can make to the API in a burst before\n{option}`services.gradient.http.callerRequestsPerSecond` applies.",
+    "default": "150",
+    "values": []
+  },
+  {
+    "group": "http",
+    "field": "api_requests_per_second",
+    "flag": "http-api-requests-per-second",
+    "env": "GRADIENT_HTTP_API_REQUESTS_PER_SECOND",
+    "type": "NonZeroU32",
+    "description": "Sustained requests per second each client IP can make to the API as a whole, over all\ncallers behind that address. Behind a load balancer that does not pass the client address\non, all its clients share this limit.",
+    "default": "50",
+    "values": []
+  },
+  {
+    "group": "http",
+    "field": "api_request_burst",
+    "flag": "http-api-request-burst",
+    "env": "GRADIENT_HTTP_API_REQUEST_BURST",
+    "type": "NonZeroU32",
+    "description": "Requests each client IP can make to the API in a burst before\n{option}`services.gradient.http.apiRequestsPerSecond` applies.",
+    "default": "1500",
+    "values": []
+  },
+  {
+    "group": "http",
     "field": "anonymous_websocket_max_connections_per_ip",
     "flag": "http-anonymous-websocket-max-connections-per-ip",
     "env": "GRADIENT_HTTP_ANONYMOUS_WEBSOCKET_MAX_CONNECTIONS_PER_IP",

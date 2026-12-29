@@ -40,11 +40,24 @@ where
     Connection: Future<Output = Result<Text, ConnectorError>>,
     Text: Stream<Item = Result<String, ConnectorError>>,
 {
-    let first_connection = within_read_timeout(connect()).await??;
+    // The first connection takes the same transient failures as a reconnect: a `429` from the
+    // server's request rate limit (a CI fan-out of many `gradient build` calls on one API key),
+    // a `5xx` or a dropped connection. A permanent error (`401`, `404`) ends the stream here.
+    let mut attempts_without_text = 0;
+    let first_connection = loop {
+        match within_read_timeout(connect()).await.flatten() {
+            Ok(connection) => break connection,
+            Err(e) if e.is_transient() && attempts_without_text < MAX_ATTEMPTS_WITHOUT_LOG_TEXT => {
+                on_reconnect(&e);
+                sleep(reconnect_delay(attempts_without_text)).await;
+                attempts_without_text += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     Ok(stream! {
         let mut connection = Ok(first_connection);
         let mut returned = ReturnedLineHashes::default();
-        let mut attempts_without_text = 0;
         loop {
             let connected_at = Instant::now();
             let error = match connection {
@@ -83,13 +96,17 @@ where
                 return;
             };
             on_reconnect(retry);
-            let delay_secs = (1 << attempts_without_text).min(MAX_RECONNECT_DELAY_SECS);
-            sleep(Duration::from_secs(delay_secs)).await;
+            sleep(reconnect_delay(attempts_without_text)).await;
             attempts_without_text += 1;
             returned.reset_for_connection();
             connection = within_read_timeout(connect()).await.flatten();
         }
     })
+}
+
+/// 1, 2, 4 ... seconds, at most [`MAX_RECONNECT_DELAY_SECS`].
+pub(crate) fn reconnect_delay(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.min(6)).min(MAX_RECONNECT_DELAY_SECS))
 }
 
 async fn within_read_timeout<T>(read: impl Future<Output = T>) -> Result<T, ConnectorError> {
@@ -240,6 +257,40 @@ mod tests {
             shown,
             "start\nfirst attempt\nfailed\nsecond attempt\nfailed\n"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_error_on_the_first_connection_is_retried() {
+        let (shown, error, reconnects) = read(vec![
+            Err(ConnectorError::Api {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: "Too Many Requests! Wait for 0s".to_owned(),
+            }),
+            Err(server_error()),
+            Ok(text(&["one\n"])),
+        ])
+        .await;
+
+        assert_eq!(shown, "one\n");
+        assert!(error.is_none());
+        assert_eq!(reconnects, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permanent_error_on_the_first_connection_is_returned_at_once() {
+        let connections = RefCell::new(vec![Err(ConnectorError::Unauthorized(None))].into_iter());
+        let opened = open_log_stream(
+            || {
+                let next: Connection = connections
+                    .borrow_mut()
+                    .next()
+                    .unwrap_or(Err(server_error()));
+                std::future::ready(next.map(futures::stream::iter))
+            },
+            |_| panic!("no reconnect for a permanent error"),
+        )
+        .await;
+        assert!(matches!(opened.err(), Some(ConnectorError::Unauthorized(_))));
     }
 
     #[tokio::test(start_paused = true)]

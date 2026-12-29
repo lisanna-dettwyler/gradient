@@ -103,6 +103,49 @@ async fn stream_builds_outlives_the_request_timeout() {
     assert_eq!(lines, ["first\n", "second\n"]);
 }
 
+#[tokio::test]
+async fn a_rate_limited_first_stream_connection_is_opened_again() {
+    use futures::StreamExt;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/evals/eval-1/builds"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "0")
+                .set_body_string("Too Many Requests! Wait for 0s"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/evals/eval-1/builds"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/x-ndjson")
+                .set_body_string("\"first\\n\"\n\"second\\n\"\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let reconnects = std::sync::atomic::AtomicUsize::new(0);
+    let lines: Vec<String> = build_api_client_for_wiremock_server(&server)
+        .evals()
+        .stream_builds("eval-1", |e| {
+            assert!(e.to_string().contains("429"), "{e}");
+            reconnects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .await
+        .expect("the stream opens after the 429")
+        .map(Result::unwrap)
+        .collect()
+        .await;
+
+    assert_eq!(lines, ["first\n", "second\n"]);
+    assert_eq!(reconnects.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 #[expect(
     clippy::unwrap_used,
     reason = "test scaffolding: a fixture helper that cannot build its value should fail the test loudly"

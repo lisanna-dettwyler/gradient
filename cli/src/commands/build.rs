@@ -5,7 +5,7 @@
  */
 
 use crate::commands::attr_spec;
-use crate::commands::poll_evaluation_until_finished::poll_evaluation_until_terminal;
+use crate::commands::poll_evaluation_until_finished::{poll_evaluation_until_terminal, retry_read};
 use crate::commands::source_upload::start_via_nar;
 use crate::error::CliError;
 use crate::input::{client_from_config, selected_project};
@@ -48,7 +48,9 @@ pub async fn handle_build(
         return;
     }
 
-    if let Err(e) = crate::commands::logstream::stream_eval_logs(&client, &evaluation, out).await {
+    if let Err(e) =
+        crate::commands::logstream::stream_eval_logs_while_running(&client, &evaluation, out).await
+    {
         out.fail(e);
     }
 
@@ -63,9 +65,8 @@ pub async fn handle_build(
         return;
     }
 
-    let tree = client
-        .evals()
-        .artefacts(&evaluation)
+    let evals = client.evals();
+    let tree = retry_read(|| evals.artefacts(&evaluation), out)
         .await
         .unwrap_or_else(|e| out.err(ExitKind::Api, format!("Could not fetch artefacts: {e}")));
 

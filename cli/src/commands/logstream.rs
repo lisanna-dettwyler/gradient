@@ -4,14 +4,51 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+use crate::commands::poll_evaluation_until_finished::retry_read;
 use crate::logfmt;
 use crate::output::Output;
+use crate::tui::watch::eval_is_terminal;
 use connector::ConnectorError;
 use connector::api::EvaluationMessageResponse;
 use futures::StreamExt;
 use futures::pin_mut;
 use std::collections::HashSet;
 use std::time::Duration;
+
+const MAX_REOPEN_DELAY_SECS: u64 = 30;
+
+/// Streams the logs of an evaluation until the evaluation ends. The stream gives up after its
+/// own reconnect attempts when the server keeps answering with a transient error: its request
+/// rate limit (`429`, a CI fan-out of many `gradient build` calls on one API key), a `5xx` or a
+/// dropped connection. This then reads the evaluation and opens the stream again while the
+/// evaluation is still running, waiting 1, 2, 4 ... 30 seconds between attempts; a permanent
+/// error ends the stream with that error.
+pub async fn stream_eval_logs_while_running(
+    client: &connector::Client,
+    evaluation: &str,
+    out: Output,
+) -> Result<(), ConnectorError> {
+    let evals = client.evals();
+    let mut reopened: u32 = 0;
+    loop {
+        let error = match stream_eval_logs(client, evaluation, out).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_transient() => e,
+            Err(e) => return Err(e),
+        };
+        let eval = retry_read(|| evals.get(evaluation), out).await?;
+        if eval_is_terminal(eval.status) {
+            return Ok(());
+        }
+        out.progress(reconnect_notice(&error));
+        tokio::time::sleep(reopen_delay(reopened)).await;
+        reopened += 1;
+    }
+}
+
+fn reopen_delay(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.min(6)).min(MAX_REOPEN_DELAY_SECS))
+}
 
 pub async fn stream_eval_logs(
     client: &connector::Client,

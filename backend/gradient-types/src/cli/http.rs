@@ -49,6 +49,30 @@ pub struct HttpArgs {
     #[arg(default_value = "20000")]
     pub cache_request_burst: NonZeroU32,
 
+    /// Sustained requests per second one caller can make to the API: an account with all its
+    /// sessions and API keys together, a project or cache API key, an exec job, or the client IP
+    /// of a visitor without credentials. A `gradient build` that follows its evaluation sends
+    /// about one request per second, so a CI fan-out of N concurrent jobs on one API key needs
+    /// about N requests per second here.
+    #[arg(default_value = "5")]
+    pub caller_requests_per_second: NonZeroU32,
+
+    /// Requests one caller can make to the API in a burst before
+    /// {option}`services.gradient.http.callerRequestsPerSecond` applies.
+    #[arg(default_value = "150")]
+    pub caller_request_burst: NonZeroU32,
+
+    /// Sustained requests per second each client IP can make to the API as a whole, over all
+    /// callers behind that address. Behind a load balancer that does not pass the client address
+    /// on, all its clients share this limit.
+    #[arg(default_value = "50")]
+    pub api_requests_per_second: NonZeroU32,
+
+    /// Requests each client IP can make to the API in a burst before
+    /// {option}`services.gradient.http.apiRequestsPerSecond` applies.
+    #[arg(default_value = "1500")]
+    pub api_request_burst: NonZeroU32,
+
     /// The maximum number of simultaneously open connections from one client IP for a visitor
     /// without an account or API key. WebSocket connections and streams of build logs both count
     /// toward this limit. IPv6 addresses use the /64 network for this limit. The connection limit

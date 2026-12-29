@@ -350,12 +350,13 @@ pub fn create_router_with_scheduler(
         trusted_proxies: state.config.network.trusted_proxies.clone().into(),
     };
     let rate_limiter_cleanup_functions = RateLimiterKeyCleanupList::default();
+    let http = &state.config.http;
     let caller_limit = rate_limit(
         &RateLimitBucketOwnerOrClientIpKey {
             client_ip: key.clone(),
         },
-        Duration::from_millis(200),
-        150,
+        Duration::from_secs(1) / http.caller_requests_per_second.get(),
+        http.caller_request_burst.get(),
         &rate_limiter_cleanup_functions,
     )?;
     let rate_limit =
@@ -519,8 +520,8 @@ pub fn create_router_with_scheduler(
 
     let api = api
         .route_layer(GovernorLayer::new(rate_limit(
-            Duration::from_millis(20),
-            1500,
+            Duration::from_secs(1) / http.api_requests_per_second.get(),
+            http.api_request_burst.get(),
         )?))
         .merge(cache_upload_api)
         .merge(webhook_routes);
@@ -568,7 +569,6 @@ pub fn create_router_with_scheduler(
         app = app.merge(metrics_route);
     }
 
-    let http = &state.config.http;
     let visitor_state = state.with_visitor_pool();
     let nar_cache_limit = || {
         rate_limit(
