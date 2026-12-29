@@ -117,12 +117,13 @@ pub(crate) async fn json_lines<T: DeserializeOwned + Send + 'static>(
 pub(crate) async fn send_upload(
     timer: &TransferNoProgressTimer,
     build: impl Fn() -> Result<RequestBuilder, ConnectorError>,
+    on_resend: &(dyn Fn(&UploadResend) + Sync),
 ) -> Result<Response, ConnectorError> {
     const ATTEMPTS: u32 = 30;
     const LONGEST_WAIT_SECS: u64 = 60;
     let mut attempt = 1;
     loop {
-        let (sent, wait) = match timer
+        let (sent, wait, reason) = match timer
             .send_request_and_timeout_when_no_progress_for_idle_limit(build()?)
             .await
         {
@@ -138,25 +139,55 @@ pub(crate) async fn send_upload(
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-                let wait = asked_to_wait.then(|| retry_after.unwrap_or_else(|| backoff_secs(attempt)));
-                (Ok(resp), wait)
+                let wait =
+                    asked_to_wait.then(|| retry_after.unwrap_or_else(|| backoff_secs(attempt)));
+                let reason = resp.status().to_string();
+                (Ok(resp), wait, reason)
             }
             Err(ConnectorError::Transport(e)) if !e.is_builder() => {
-                (Err(ConnectorError::Transport(e)), Some(backoff_secs(attempt)))
+                let reason = format!("no reply: {e}");
+                (
+                    Err(ConnectorError::Transport(e)),
+                    Some(backoff_secs(attempt)),
+                    reason,
+                )
             }
             Err(ConnectorError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
-                (Err(ConnectorError::Io(e)), Some(backoff_secs(attempt)))
+                let reason = format!("no reply: {e}");
+                (
+                    Err(ConnectorError::Io(e)),
+                    Some(backoff_secs(attempt)),
+                    reason,
+                )
             }
             Err(e) => return Err(e),
         };
         match wait {
             Some(secs) if attempt < ATTEMPTS && secs <= LONGEST_WAIT_SECS => {
-                tokio::time::sleep(std::time::Duration::from_secs(secs.max(1))).await;
+                let wait = std::time::Duration::from_secs(secs.max(1));
+                on_resend(&UploadResend {
+                    attempt,
+                    wait,
+                    reason,
+                });
+                tokio::time::sleep(wait).await;
                 attempt += 1;
             }
             _ => return sent,
         }
     }
+}
+
+/// One attempt of an upload request that [`send_upload`] sends again, reported before the wait.
+#[derive(Debug, Clone)]
+pub struct UploadResend {
+    /// The attempt that failed, from 1.
+    pub attempt: u32,
+    /// The wait before the next attempt.
+    pub wait: std::time::Duration,
+    /// The answer that failed: the status line (`429 Too Many Requests`, `502 Bad Gateway`) or
+    /// `no reply: ...` for a connection that ended without one.
+    pub reason: String,
 }
 
 /// 1, 2, 4 ... 30 seconds for the attempt number (from 1).

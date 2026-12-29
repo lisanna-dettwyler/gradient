@@ -18,7 +18,13 @@ fn client(server: &MockServer) -> Client {
 async fn upload_chunk(server: &MockServer) -> Result<u64, ConnectorError> {
     client(server)
         .build_requests()
-        .upload_source_chunk("abc", "p", 0, bytes::Bytes::from_static(&[1, 2, 3]))
+        .upload_source_chunk(
+            "abc",
+            "p",
+            0,
+            bytes::Bytes::from_static(&[1, 2, 3]),
+            &|_| {},
+        )
         .await
 }
 
@@ -67,7 +73,30 @@ async fn a_chunk_refused_twice_by_the_rate_limit_is_sent_a_third_time_at_the_sam
         .mount(&server)
         .await;
 
-    assert_eq!(upload_chunk(&server).await.unwrap(), 3);
+    let resends = std::sync::Mutex::new(Vec::new());
+    let received = client(&server)
+        .build_requests()
+        .upload_source_chunk(
+            "abc",
+            "p",
+            0,
+            bytes::Bytes::from_static(&[1, 2, 3]),
+            &|resend| {
+                resends.lock().unwrap().push(resend.clone());
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(received, 3);
+    let resends = resends.into_inner().unwrap();
+    assert_eq!(resends.len(), 2);
+    assert_eq!((resends[0].attempt, resends[1].attempt), (1, 2));
+    assert!(
+        resends[0].reason.starts_with("429"),
+        "{}",
+        resends[0].reason
+    );
+    assert_eq!(resends[0].wait, std::time::Duration::from_secs(1));
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 3);
     for request in &requests {
@@ -158,7 +187,13 @@ async fn a_connection_closed_before_any_answer_is_sent_again() {
         .expect("client");
     let received = client
         .build_requests()
-        .upload_source_chunk("abc", "p", 0, bytes::Bytes::from_static(&[1, 2, 3]))
+        .upload_source_chunk(
+            "abc",
+            "p",
+            0,
+            bytes::Bytes::from_static(&[1, 2, 3]),
+            &|_| {},
+        )
         .await
         .expect("the chunk is sent again on a new connection");
     assert_eq!(received, 3);

@@ -282,12 +282,26 @@ pub async fn source_finalize(
     .await?;
 
     let key = source_upload_key(&sender, &upload);
+    let owner = key.owner;
     let not_staged = || BuildRequestRefusal::NoStagedSourceUpload {
         reason: "no chunks arrived for this upload".into(),
     };
-    let staged = find_chunked_upload(&state.web_db, key)
-        .await?
-        .ok_or_else(not_staged)?;
+    let mut staged = find_chunked_upload(&state.web_db, key).await?;
+    if staged.is_none() {
+        // A repeated finalize: the reply of the first one was lost (a proxy cut the connection
+        // while the server built the NAR) and the staged upload is being finalized or gone.
+        // The client gets the same evaluation; after a failed finalize the restored upload.
+        if let Some(response) = state
+            .memory
+            .finalized_source_uploads
+            .reply_of_earlier_finalize(owner, &upload)
+            .await
+        {
+            return Ok(ok_json(response));
+        }
+        staged = find_chunked_upload(&state.web_db, key).await?;
+    }
+    let staged = staged.ok_or_else(not_staged)?;
     if staged.received_bytes == 0 {
         return Err(BuildRequestRefusal::EmptySourceUpload.into());
     }
@@ -318,11 +332,14 @@ pub async fn source_finalize(
         staged.received_bytes,
     )
     .await?;
+    let finalize_reply = state.memory.finalized_source_uploads.start(owner, &upload);
     let response = spawn_detached(&state.shutdown.clone(), async move {
         let key = source_upload_key(&sender, &upload);
+        let replies = &state.memory.finalized_source_uploads;
         if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id)
             .await?
         {
+            replies.failed(owner, &upload);
             return Err(not_staged().into());
         }
         let response = finalize_build_request(
@@ -339,6 +356,10 @@ pub async fn source_finalize(
         .await;
         delete_chunks_or_restore_upload(&state.web_db, &state.nar_storage, key, &staged, &response)
             .await;
+        match &response {
+            Ok(response) => replies.finished(owner, &upload, &finalize_reply, response),
+            Err(_) => replies.failed(owner, &upload),
+        }
         response
     })
     .await?;

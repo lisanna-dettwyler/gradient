@@ -8,6 +8,7 @@ use crate::commands::build::{BuildParams, Checkout, TrackedFile, input_overrides
 use crate::error::{CliError, FileAction};
 use crate::output::{ExitKind, Output};
 use connector::ConnectorError;
+use connector::UploadResend;
 use connector::api::{BaseCommitRequest, DispatchResponse, SourceFinalize};
 use futures::StreamExt as _;
 use harmonia_file_nar::NarByteStream;
@@ -77,8 +78,16 @@ pub(crate) async fn start_via_nar(
     while offset < total {
         let end = (offset as usize + SOURCE_UPLOAD_CHUNK_SIZE).min(nar.len());
         let chunk = nar.slice(offset as usize..end);
+        let on_resend = |resend: &UploadResend| {
+            out.progress(format!(
+                "Source upload: the chunk at offset {offset} of {total} bytes got {}; sending it again in {} s (attempt {} failed)",
+                resend.reason,
+                resend.wait.as_secs(),
+                resend.attempt
+            ));
+        };
         match requests
-            .upload_source_chunk(&upload, project, offset, chunk)
+            .upload_source_chunk(&upload, project, offset, chunk, &on_resend)
             .await
         {
             Ok(received) if received > offset => offset = received,
@@ -102,8 +111,18 @@ pub(crate) async fn start_via_nar(
         rev: checkout.rev.clone(),
         last_modified: checkout.last_modified,
     };
+    let finalize_resent = std::sync::atomic::AtomicBool::new(false);
+    let on_resend = |resend: &UploadResend| {
+        finalize_resent.store(true, std::sync::atomic::Ordering::Relaxed);
+        out.progress(format!(
+            "Source upload: the finalize request got {}; sending it again in {} s (attempt {} failed)",
+            resend.reason,
+            resend.wait.as_secs(),
+            resend.attempt
+        ));
+    };
     let result = match requests
-        .finalize_source(&upload, project, body(&checkout))
+        .finalize_source(&upload, project, body(&checkout), &on_resend)
         .await
     {
         // A server from before named checkouts refuses the two fields outright; it still
@@ -113,18 +132,40 @@ pub(crate) async fn start_via_nar(
                 "The server does not take the checkout's commit and time yet: the remote evaluation reads self.rev and self.lastModified as unset.",
             );
             requests
-                .finalize_source(&upload, project, body(&Checkout::default()))
+                .finalize_source(&upload, project, body(&Checkout::default()), &on_resend)
                 .await
         }
         other => other,
     };
     match result {
         Ok(d) => d,
+        // The staged upload is gone after a finalize whose reply never reached us: a server
+        // from before the remembered finalize replies took the upload then (the evaluation
+        // most likely started) and cannot answer the repeated request.
+        Err(e) if finalize_resent.load(std::sync::atomic::Ordering::Relaxed)
+            && is_no_staged_upload_refusal(&e) =>
+        {
+            out.err(
+                ExitKind::from(&e),
+                format!(
+                    "{} The first finalize request was cut before its reply arrived and this server does not keep the reply for a repeated one: the evaluation most likely started without this command. Check the project's build-request task.",
+                    upload_error_message(&e, nar_len, file_count, project)
+                ),
+            )
+        }
         Err(e) => out.err(
             ExitKind::from(&e),
             upload_error_message(&e, nar_len, file_count, project),
         ),
     }
+}
+
+fn is_no_staged_upload_refusal(err: &ConnectorError) -> bool {
+    matches!(
+        err,
+        ConnectorError::Api { status, message }
+            if status.as_u16() == 400 && message.contains("no staged source upload")
+    )
 }
 
 fn is_unknown_checkout_fields_refusal(err: &ConnectorError) -> bool {
@@ -227,6 +268,23 @@ mod tests {
         let msg = upload_error_message(&err, 1024, 3, "acme");
         assert!(msg.contains("HTTP 400"), "{msg}");
         assert!(msg.contains("multipart/form-data"), "{msg}");
+    }
+
+    #[test]
+    fn a_repeated_finalize_the_server_no_longer_knows_is_recognised() {
+        let refusal = ConnectorError::Api {
+            status: StatusCode::BAD_REQUEST,
+            message: "no staged source upload: no chunks arrived for this upload".to_string(),
+        };
+        assert!(is_no_staged_upload_refusal(&refusal));
+        let other = ConnectorError::Api {
+            status: StatusCode::BAD_REQUEST,
+            message: "Unknown fields: rev".to_string(),
+        };
+        assert!(!is_no_staged_upload_refusal(&other));
+        assert!(!is_no_staged_upload_refusal(&ConnectorError::Unauthorized(
+            None
+        )));
     }
 
     #[test]

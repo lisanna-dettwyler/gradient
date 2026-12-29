@@ -488,18 +488,22 @@ impl CachesApi<'_> {
         chunk: bytes::Bytes,
     ) -> Result<u64, ConnectorError> {
         let timer = self.0.transfer_no_progress_timer();
-        let resp = http::send_upload(&timer, || {
-            Ok(self
-                .0
-                .authenticated_request_without_time_limit(
-                    Method::PUT,
-                    &["caches", cache, "nars", store_hash, "chunk"],
-                )?
-                .query(&[("offset", offset)])
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .header(reqwest::header::CONTENT_LENGTH, chunk.len())
-                .body(timer.request_body_stream_from_bytes_recording_progress(chunk.clone())))
-        })
+        let resp = http::send_upload(
+            &timer,
+            || {
+                Ok(self
+                    .0
+                    .authenticated_request_without_time_limit(
+                        Method::PUT,
+                        &["caches", cache, "nars", store_hash, "chunk"],
+                    )?
+                    .query(&[("offset", offset)])
+                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                    .header(reqwest::header::CONTENT_LENGTH, chunk.len())
+                    .body(timer.request_body_stream_from_bytes_recording_progress(chunk.clone())))
+            },
+            &|_| {},
+        )
         .await?;
         let received: ChunkReceived = http::decode(resp).await?;
         Ok(received.received)
@@ -511,15 +515,19 @@ impl CachesApi<'_> {
         store_hash: &str,
         narinfo: NarinfoPart,
     ) -> Result<(), ConnectorError> {
-        let resp = http::send_upload(&self.0.upload_complete_no_progress_timer(), || {
-            Ok(self
-                .0
-                .authenticated_request_without_time_limit(
-                    Method::POST,
-                    &["caches", cache, "nars", store_hash, "finalize"],
-                )?
-                .json(&narinfo))
-        })
+        let resp = http::send_upload(
+            &self.0.upload_complete_no_progress_timer(),
+            || {
+                Ok(self
+                    .0
+                    .authenticated_request_without_time_limit(
+                        Method::POST,
+                        &["caches", cache, "nars", store_hash, "finalize"],
+                    )?
+                    .json(&narinfo))
+            },
+            &|_| {},
+        )
         .await?;
         let _: serde_json::Value = http::decode(resp).await?;
         Ok(())

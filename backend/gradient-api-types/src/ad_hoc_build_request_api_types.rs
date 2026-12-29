@@ -45,7 +45,7 @@ pub struct BaseCommitRequest {
     pub commit: String,
 }
 
-#[derive(Serialize, Deserialize, Debug, utoipa::ToSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
 pub struct DispatchResponse {
     pub evaluation: EvaluationId,
     pub task: TaskId,

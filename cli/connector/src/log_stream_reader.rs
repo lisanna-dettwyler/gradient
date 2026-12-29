@@ -290,7 +290,10 @@ mod tests {
             |_| panic!("no reconnect for a permanent error"),
         )
         .await;
-        assert!(matches!(opened.err(), Some(ConnectorError::Unauthorized(_))));
+        assert!(matches!(
+            opened.err(),
+            Some(ConnectorError::Unauthorized(_))
+        ));
     }
 
     #[tokio::test(start_paused = true)]

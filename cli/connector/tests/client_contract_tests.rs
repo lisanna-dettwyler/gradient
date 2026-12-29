@@ -392,8 +392,8 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         logout(),
     );
     record_call_errors!(calls, "build_requests", client.build_requests();
-        upload_source_chunk(ID, ID, 0, "a".into()),
-        finalize_source(ID, ID, body()),
+        upload_source_chunk(ID, ID, 0, "a".into(), &|_| {}),
+        finalize_source(ID, ID, body(), &|_| {}),
     );
     record_call_errors!(calls, "builds", client.builds();
         get(ID),

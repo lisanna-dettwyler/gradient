@@ -3,6 +3,7 @@
 
 pub mod error;
 pub use error::ConnectorError;
+pub use http::UploadResend;
 
 pub mod admin;
 pub mod api_keys;
