@@ -7,6 +7,7 @@
 use super::DeepGcReport;
 use anyhow::{Context, Result};
 use gradient_db::chunked_upload_queries::{delete_stale_uploads, get_chunked_upload_try_ids};
+use gradient_db::finalized_source_nars::delete_finalized_source_nars_unused_for;
 use gradient_db::open_multipart_upload_queries::{
     delete_multipart_upload_record, list_abandoned_multipart_uploads,
 };
@@ -358,8 +359,23 @@ async fn referenced_exec_attempts(
     .collect())
 }
 
+/// A source NAR record no build request used for this long is forgotten; a record whose NAR
+/// is gone is dropped at use anyway.
+const FINALIZED_SOURCE_NAR_RECORD_UNUSED: std::time::Duration =
+    std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
 async fn pass_partials(db: &DbContext, report: &mut DeepGcReport) -> Result<()> {
     let nar_storage = &db.storage.nar_storage;
+    let forgotten =
+        delete_finalized_source_nars_unused_for(&db.worker_db, FINALIZED_SOURCE_NAR_RECORD_UNUSED)
+            .await
+            .context("forget unused source NAR records")?;
+    if forgotten > 0 {
+        tracing::info!(
+            forgotten,
+            "source NAR records no build request used for 30 days are forgotten"
+        );
+    }
     report.stale_partials_removed += nar_storage
         .delete_expired_temporary_nar_uploads()
         .await

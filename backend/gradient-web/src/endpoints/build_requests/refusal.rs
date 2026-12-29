@@ -62,6 +62,12 @@ pub(crate) enum BuildRequestRefusal {
     NoStagedSourceUpload { reason: String },
     #[error("empty source upload")]
     EmptySourceUpload,
+    #[error("invalid source hash: give the 64 hexadecimal characters of the NAR's blake3 hash")]
+    InvalidSourceHash,
+    #[error(
+        "no recorded source NAR for this hash in the project: upload the source and finalize without `source_hash`"
+    )]
+    SourceNotRecorded,
     #[error("every writable cache of the project is full")]
     CacheStorageFull,
     #[error("{}", gradient_db::caches::capacity::UPLOAD_STORAGE_LIMIT_ERROR)]
@@ -88,6 +94,7 @@ impl Refusal for BuildRequestRefusal {
             | Self::TooManyUnfinishedBuildRequests { .. }
             | Self::BuildRequestTooDeep { .. } => RefusalStatus::Conflict,
             Self::UploadSessionExpired => RefusalStatus::Gone,
+            Self::SourceNotRecorded => RefusalStatus::NotFound,
             Self::RevRequired => RefusalStatus::Forbidden,
             Self::ManifestSizeOverflow
             | Self::ManifestTooLarge { .. }
@@ -111,7 +118,8 @@ impl Refusal for BuildRequestRefusal {
             | Self::SourceArchive(_)
             | Self::InvalidUploadId
             | Self::NoStagedSourceUpload { .. }
-            | Self::EmptySourceUpload => RefusalStatus::BadRequest,
+            | Self::EmptySourceUpload
+            | Self::InvalidSourceHash => RefusalStatus::BadRequest,
         }
     }
 }

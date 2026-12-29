@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::digest::Sha256AndByteCountReaderWithClaimedSizeLimit;
+use crate::digest::{Blake3Reader, Sha256AndByteCountReaderWithClaimedSizeLimit};
 use crate::nar_reader::{nar_reader_from_stream, parse_nar_with_path_limit};
 use crate::{
     ClientClaimedNarUploadHashesAndSizes, NarStore,
@@ -27,6 +27,9 @@ const READ_BUFFER_BYTES: usize = 256 * 1024;
 pub struct SourceNar {
     pub store_path: String,
     pub store_hash: String,
+    /// blake3 of the uncompressed NAR, in lowercase hex: the identity a client names to build
+    /// from this source again without uploading it.
+    pub content_hash: String,
     pub temporary: ServerWrittenTemporaryNarKey,
     pub verified: ServerComputedNarAndCompressedFileHashesAndSizes,
 }
@@ -93,7 +96,8 @@ async fn read_valid_source_nar<R: AsyncRead + Unpin>(nar: R) -> Result<()> {
 
 impl NarStore {
     pub async fn store_source_nar<R: AsyncRead + Unpin + Send>(&self, nar: R) -> Result<SourceNar> {
-        let uncompressed = Sha256AndByteCountReaderWithClaimedSizeLimit::new(nar, u64::MAX);
+        let uncompressed =
+            Sha256AndByteCountReaderWithClaimedSizeLimit::new(Blake3Reader::new(nar), u64::MAX);
         let encoder = ZstdEncoder::with_quality(
             BufReader::with_capacity(READ_BUFFER_BYTES, uncompressed),
             Level::Precise(gradient_wire::constants::NAR_ZSTD_LEVEL),
@@ -104,10 +108,11 @@ impl NarStore {
             .await?;
         let checked = async {
             let (encoder, file_hash, file_size) = compressed.into_reader_sha256_and_count()?;
-            let (_, nar_hash, nar_size) = encoder
+            let (hashed, nar_hash, nar_size) = encoder
                 .into_inner()
                 .into_inner()
                 .into_reader_sha256_and_count()?;
+            let (_, content_hash) = hashed.into_reader_and_hex();
             let (store_path, store_hash) = source_store_path(&nar_hash)?;
             let verified = self
                 .read_uploaded_nar_at_temporary_key_and_check_client_hash_and_sizes(
@@ -128,13 +133,14 @@ impl NarStore {
                 .await?
                 .context("The uploaded source NAR is missing in the storage")?;
             read_valid_source_nar(nar_reader_from_stream(stored)).await?;
-            Ok((store_path, store_hash, verified))
+            Ok((store_path, store_hash, content_hash, verified))
         }
         .await;
         match checked {
-            Ok((store_path, store_hash, verified)) => Ok(SourceNar {
+            Ok((store_path, store_hash, content_hash, verified)) => Ok(SourceNar {
                 store_path,
                 store_hash,
+                content_hash,
                 temporary,
                 verified,
             }),
@@ -189,6 +195,16 @@ mod tests {
         let name = from_dir.store_path.strip_prefix("/nix/store/").unwrap();
         assert_eq!(name, format!("{}-source", from_dir.store_hash));
         assert_eq!(from_dir.store_hash.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn the_content_hash_is_blake3_of_the_uncompressed_nar() {
+        let (dir, storage) = (make_staging_dir(), TempDir::new().unwrap());
+        let store = NarStore::local(storage.path()).unwrap();
+        let nar = nar_of(&dir).await;
+        let stored = store.store_source_nar(nar.as_slice()).await.unwrap();
+        assert_eq!(stored.content_hash, blake3::hash(&nar).to_hex().to_string());
+        assert_eq!(stored.content_hash.len(), 64);
     }
 
     #[tokio::test]

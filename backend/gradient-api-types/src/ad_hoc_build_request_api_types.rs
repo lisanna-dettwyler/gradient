@@ -85,6 +85,37 @@ pub struct SourceFinalize {
     /// uploaded flake reads the same as in the checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<i64>,
+    /// The blake3 hash of the source NAR, 64 hex characters, when the project already holds
+    /// that source (`GET /build-requests/source/by-hash/{hash}` answered `present`). With no
+    /// chunks staged under the upload id, the build request is then created from the recorded
+    /// source NAR, and nothing is uploaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
+}
+
+/// Whether the project holds the source NAR of a content hash.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceLookupState {
+    /// A build request was finalized from this source: finalize with `source_hash` and skip
+    /// the upload.
+    Present,
+    /// Another caller is uploading or finalizing this source: ask again, with `wait`, or
+    /// upload.
+    InFlight,
+    /// Nothing is known about this source: upload it.
+    Absent,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]
+pub struct SourceLookupResponse {
+    pub state: SourceLookupState,
+    /// The stored source path, with `present`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+    /// The size of the NAR in bytes, with `present`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nar_size: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]

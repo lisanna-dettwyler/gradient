@@ -134,19 +134,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_repeated_request_waits_for_the_running_finalize_and_gets_its_reply() {
-        let uploads = std::sync::Arc::new(FinalizedSourceUploads::default());
+        let uploads = FinalizedSourceUploads::default();
         let reply = uploads.start(Uuid::nil(), "u");
-        let waiting = tokio::spawn({
-            let uploads = std::sync::Arc::clone(&uploads);
-            async move { uploads.reply_of_earlier_finalize(Uuid::nil(), "u").await }
-        });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
-        uploads.finished(Uuid::nil(), "u", &reply, &response());
-        let got = waiting
-            .await
-            .unwrap()
-            .expect("the reply of the finished finalize");
+        let waiting = uploads.reply_of_earlier_finalize(Uuid::nil(), "u");
+        let finishing = async {
+            tokio::task::yield_now().await;
+            uploads.finished(Uuid::nil(), "u", &reply, &response());
+        };
+        let (got, ()) = tokio::join!(waiting, finishing);
+        let got = got.expect("the reply of the finished finalize");
         assert_eq!(got.evaluation, response().evaluation);
         // and again, now at once
         assert!(

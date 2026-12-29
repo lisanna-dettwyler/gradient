@@ -61,6 +61,9 @@ pub struct InstanceMemory {
     /// Replies of finished source-upload finalize requests, for a client that repeats one after
     /// its connection was cut before the reply arrived.
     pub finalized_source_uploads: Arc<crate::finalized_source_uploads::FinalizedSourceUploads>,
+    /// Source uploads in progress by project and content hash, so that concurrent build
+    /// requests of one source upload it once.
+    pub source_uploads_in_flight: Arc<crate::source_uploads_in_flight::InFlightSourceUploads>,
     pub pending_credentials: PendingCredentialsStore,
     pub upstream_query: Arc<UpstreamQueryLimits>,
     pub cache_query_tasks: Arc<Semaphore>,

@@ -6,7 +6,7 @@
 
 use crate::commands::attr_spec;
 use crate::commands::poll_evaluation_until_finished::{poll_evaluation_until_terminal, retry_read};
-use crate::commands::source_upload::start_via_nar;
+use crate::commands::source_upload::{SourceIdentity, start_via_nar};
 use crate::error::CliError;
 use crate::input::{client_from_config, selected_project};
 use crate::output::{ExitKind, Output};
@@ -182,12 +182,11 @@ pub(crate) async fn submit_build_request(
         out.progress(warning);
     }
 
-    let source = find_remote_commit_and_url(&repo);
-    let checkout = head_checkout(&repo);
-    let started = start_via_nar(
-        &client, &project, &entries, &params, source, checkout, quiet, out,
-    )
-    .await;
+    let identity = SourceIdentity {
+        base: find_remote_commit_and_url(&repo),
+        checkout: head_checkout(&repo),
+    };
+    let started = start_via_nar(&client, &project, &entries, &params, identity, quiet, out).await;
     (client, started)
 }
 

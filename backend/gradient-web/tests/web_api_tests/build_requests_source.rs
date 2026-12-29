@@ -103,3 +103,119 @@ async fn source_upload_missing_nar_is_400() {
 
     res.assert_status(StatusCode::BAD_REQUEST);
 }
+
+mod lookup_by_hash {
+    use super::with_project_access;
+    use axum::http::StatusCode;
+    use gradient_entity::cached_path;
+    use gradient_fixtures::mock::mock_db;
+    use gradient_fixtures::test_date;
+    use gradient_test_support::web::{make_test_server, make_token, with_auth};
+    use gradient_types::SessionId;
+    use gradient_types::ids::CachedPathId;
+    use sea_orm::Value;
+    use serde_json::Value as Json;
+    use std::collections::BTreeMap;
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const STORE_HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+
+    fn lookup_url(hash: &str) -> String {
+        format!("/api/v1/build-requests/source/by-hash/{hash}?project=test-project")
+    }
+
+    fn record() -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            (
+                "store_path".to_owned(),
+                format!("/nix/store/{STORE_HASH}-source").into(),
+            ),
+            ("nar_size".to_owned(), 3_i64.into()),
+        ])
+    }
+
+    fn stored_copy() -> cached_path::Model {
+        cached_path::Model {
+            id: CachedPathId::now_v7(),
+            hash: STORE_HASH.into(),
+            nar_object_storage_key: "nars/source".into(),
+            package: "source".into(),
+            file_hash: None,
+            file_size: None,
+            nar_size: 3,
+            nar_hash: "sha256:0000000000000000000000000000000000000000000000000000".into(),
+            ca: None,
+            references: None,
+            deriver: None,
+            debug_info_indexed: false,
+            server_computed_hashes_and_sizes: true,
+            server_computed_store_path: true,
+            storage_limit_user: None,
+            created_at: test_date(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_nobody_finalized_is_absent() {
+        let session_id = SessionId::now_v7();
+        let db = with_project_access(with_auth(mock_db(), session_id))
+            .append_query_results([Vec::<BTreeMap<String, Value>>::new()]);
+        let server = make_test_server(db.into_connection());
+
+        let res = server
+            .get(&lookup_url(HASH))
+            .add_header(
+                "authorization",
+                format!("Bearer {}", make_token(session_id)),
+            )
+            .await;
+
+        res.assert_status_ok();
+        let body: Json = res.json();
+        assert_eq!(body["message"]["state"], "absent");
+        assert!(body["message"].get("store_path").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_source_the_project_still_holds_is_present() {
+        let session_id = SessionId::now_v7();
+        let db = with_project_access(with_auth(mock_db(), session_id))
+            .append_query_results([vec![record()]])
+            .append_query_results([vec![stored_copy()]]);
+        let server = make_test_server(db.into_connection());
+
+        let res = server
+            .get(&lookup_url(HASH))
+            .add_header(
+                "authorization",
+                format!("Bearer {}", make_token(session_id)),
+            )
+            .await;
+
+        res.assert_status_ok();
+        let body: Json = res.json();
+        assert_eq!(body["message"]["state"], "present");
+        assert_eq!(
+            body["message"]["store_path"],
+            format!("/nix/store/{STORE_HASH}-source")
+        );
+        assert_eq!(body["message"]["nar_size"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_hash_that_is_not_64_hex_characters_is_refused() {
+        let session_id = SessionId::now_v7();
+        let db = with_auth(mock_db(), session_id);
+        let server = make_test_server(db.into_connection());
+
+        let res = server
+            .get(&lookup_url("not-a-hash"))
+            .add_header(
+                "authorization",
+                format!("Bearer {}", make_token(session_id)),
+            )
+            .await;
+
+        res.assert_status(StatusCode::BAD_REQUEST);
+    }
+}

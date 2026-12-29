@@ -30,6 +30,9 @@ use gradient_db::caches::capacity::{project_caches_all_full, upload_fits_storage
 use gradient_db::exec_jobs::reads::{
     count_parent_job_levels, count_unfinished_exec_job_evaluations, load_evaluation_with_job_lock,
 };
+use gradient_db::finalized_source_nars::{
+    FinalizedSourceNar, record_finalized_source_nar, touch_finalized_source_nar,
+};
 use gradient_db::lookup::by_id;
 use gradient_entity::evaluation::RunOptions;
 use gradient_entity::store_path_content_producer::CacheUploadChannel;
@@ -285,6 +288,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
             return Err(e);
         }
     };
+    let nar_size = nar.verified.nar_size();
 
     graph
         .commit_nar(NarCommit {
@@ -336,8 +340,55 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
         return Err(BuildRequestRefusal::UploadSessionAlreadyDispatched.into());
     }
 
+    // The next build request of the same source (a CI fan-out on one commit) names this hash
+    // instead of uploading the NAR again.
+    record_finalized_source_nar(
+        &tx,
+        project.id.into_inner(),
+        &nar.content_hash,
+        &stored.full(),
+        nar_size,
+    )
+    .await?;
+
     tx.commit().await?;
 
+    Ok(response)
+}
+
+/// Queues a build request on a source NAR the project holds from an earlier finalize: the
+/// same rows as [`finalize_build_request`] writes after it stored the NAR, with the checkout's
+/// commit and time the client named, and nothing uploaded.
+pub(super) async fn queue_build_request_for_recorded_source(
+    db: &DbContext,
+    project: &MProject,
+    sender: &WorkCaller,
+    options: AcceptedBuildRequestOptions,
+    content_hash: &str,
+    source: &FinalizedSourceNar,
+) -> WebResult<DispatchResponse> {
+    let store_hash = StorePath::parse_stored_hash(&source.store_path)
+        .map_err(|e| anyhow::anyhow!("the recorded source path is malformed: {e}"))?;
+    let tx = db.web_db.inner().begin().await?;
+    let response = queue_build_request(
+        &tx,
+        &db.config,
+        project,
+        sender,
+        BuildRequestSource {
+            repository: source.store_path.clone(),
+            commit_hash: options.rev.unwrap_or_else(|| vec![0; COMMIT_HASH_BYTES]),
+            committed_at: commit_time(options.last_modified),
+            commit_message: format!("Build request {store_hash}"),
+            target: options.target,
+            input_overrides: options.input_overrides,
+            run_options: options.run,
+            base: options.base,
+        },
+    )
+    .await?;
+    touch_finalized_source_nar(&tx, project.id.into_inner(), content_hash).await?;
+    tx.commit().await?;
     Ok(response)
 }
 

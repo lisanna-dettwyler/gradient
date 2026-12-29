@@ -244,6 +244,7 @@ gradient account switch work
 | `gradient eval <PATTERN>...` | `--workers <N>`, `--max-rss <MiB>`, `--max-memory <MiB>` | Evaluate a flake to derivations locally, a JSON line per attribute. Only in `gradient-cli-full`, see [below](#local-evaluation) |
 
 - `build` and `run` no longer accept the `-p` short flag. Use the global `--project <NAME>` instead.
+- `build` and `run` upload the tracked files as one NAR, once per source: a NAR the project already holds (the same tracked content, submitted before by any caller) is not sent again, and while another caller uploads the same NAR the command waits for that upload, up to five minutes. `GRADIENT_SOURCE_UPLOAD=always` uploads without asking.
 - `<EVALUATION>` can receive an evaluation UUID, `project/task` (the latest evaluation of the task), `project/task@<commit>` (a full or short commit hash), or a link from the Web UI. Build `<ID>` can receive a build UUID, or a link to a log page with `?build=<id>` appended. `--task` can also receive a link to a task page.
 - Exit codes 0, 1, 2, 3, 4 and 5 map to success, server error or evaluation failure, incorrect usage, not logged in, evaluation abort and timeout. A script designed to accept an aborted evaluation can check for 4, for example ``gradient evaluation wait acme/web || [ $? -eq 4 ]``.
 

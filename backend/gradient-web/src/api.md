@@ -47,7 +47,7 @@ share the same tier. Clients that exceed their bucket receive HTTP
 | cache-inspect | `/cache/{cache}/{ls,serve}/*` | 1 req / 333 ms | 180 |
 | cache-log | `/cache/{cache}/log/*` | 1 req / 333 ms | 900 |
 | cache-upload | `POST /caches/{cache}/nars`, `PUT /caches/{cache}/nars/{hash}/chunk`, `POST /caches/{cache}/nars/{hash}/finalize` | 1 req / 2 ms | 10000 |
-| source-upload | `POST /build-requests/source`, `PUT /build-requests/source/{upload}/chunk`, `POST /build-requests/source/{upload}/finalize` | 1 req / 2 ms | 10000 |
+| source-upload | `POST /build-requests/source`, `PUT /build-requests/source/{upload}/chunk`, `POST /build-requests/source/{upload}/finalize`, `GET /build-requests/source/by-hash/{hash}` | 1 req / 2 ms | 10000 |
 | default | everything else | 1 req / 200 ms | 150 |
 
 A refusal on an upload route (`429`, `503`, `413`, `401`) leaves after the server has read the
@@ -59,6 +59,36 @@ stays full answers `503` with `Retry-After`, while a single upload above the bud
 
 Client IP is taken from `X-Forwarded-For` / `X-Real-IP` (deployments are
 expected behind a reverse proxy), falling back to the connection peer IP.
+
+## Source Uploads
+
+`gradient build` and `gradient run` pack the tracked files of a checkout into one NAR and
+stage it in chunks (`PUT /build-requests/source/{upload}/chunk`, upload id
+`<blake3 of the NAR>-<nonce>`), then `POST /build-requests/source/{upload}/finalize` stores
+the NAR as `/nix/store/<hash>-source` and queues the evaluation. A CI fan-out on one commit
+runs dozens of such commands on the same tree, so one upload per source is enough:
+
+- Every finalize records the server's own blake3 hash of the stored NAR with the stored path,
+  per project (`finalized_source_nars`).
+- `GET /build-requests/source/by-hash/{hash}?project=<p>` answers `present` with the stored
+  path and NAR size while the project still holds that NAR (a record whose NAR the garbage
+  collection took is dropped and answers `absent`), `in_flight` while another caller is
+  uploading or finalizing it, or `absent`. `claim=true` marks an absent hash as in flight for
+  the caller, who uploads it next; `wait=<secs>` (at most 60) holds the answer while the
+  upload in flight lasts, and the client asks again until its own bound (the CLI waits five
+  minutes, then uploads).
+- A finalize with `source_hash` in the body and no chunks staged under `{upload}` queues the
+  evaluation on the recorded NAR: the same `build-request` task, commit row (`rev`,
+  `last_modified`), input overrides and run options as after an upload, and the reply is kept
+  for a repeated request under the same upload id. `404` names a hash the project does not
+  hold; the client then uploads.
+- The in-flight registry lives in the memory of one server instance, like the kept finalize
+  replies. A chunk whose upload id starts with the 64-hex hash keeps the upload in flight; an
+  upload idle for two minutes, a claim without a chunk for 30 s or a finalize running for
+  15 minutes no longer counts, so callers waiting on a dead uploader upload themselves.
+  Only the server's hash of the stored NAR names a recorded source: a wrong prefix delays
+  other callers, nothing more.
+- `GRADIENT_SOURCE_UPLOAD=always` makes the CLI upload without asking (debugging).
 
 ## Request Tracing
 

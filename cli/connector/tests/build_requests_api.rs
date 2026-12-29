@@ -237,3 +237,327 @@ async fn a_500_from_a_loaded_object_store_is_sent_again() {
     assert_eq!(upload_chunk(&server).await.unwrap(), 3);
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
+
+mod source_reuse {
+    use super::client;
+    use bytes::Bytes;
+    use connector::build_requests::{
+        SourceReuse, SourceSubmission, SourceUploadError, SourceUploadEvent,
+    };
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const UPLOAD: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-n0nce";
+    const LOOKUP_PATH: &str = "/api/v1/build-requests/source/by-hash/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const CHUNK_PATH: &str = "/api/v1/build-requests/source/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-n0nce/chunk";
+    const FIVE_MINUTES: SourceReuse = SourceReuse::WaitUpTo(Duration::from_secs(300));
+
+    fn lookup(state: &str) -> ResponseTemplate {
+        let mut message = serde_json::json!({ "state": state });
+        if state == "present" {
+            message["store_path"] = "/nix/store/abc-source".into();
+            message["nar_size"] = 3.into();
+        }
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "error": false, "message": message }))
+    }
+
+    fn chunk_taken() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": false, "message": { "received": 3 }
+        }))
+    }
+
+    async fn mount_chunk_upload(server: &MockServer) {
+        Mock::given(method("PUT"))
+            .and(path(CHUNK_PATH))
+            .and(query_param("offset", "0"))
+            .and(query_param("project", "p"))
+            .respond_with(chunk_taken())
+            .mount(server)
+            .await;
+    }
+
+    /// The events as text, for assertions on what the caller was told.
+    fn recorder() -> Mutex<Vec<String>> {
+        Mutex::new(Vec::new())
+    }
+
+    async fn submit(
+        server: &MockServer,
+        reuse: SourceReuse,
+        events: &Mutex<Vec<String>>,
+    ) -> Result<SourceSubmission, SourceUploadError> {
+        client(server)
+            .build_requests()
+            .reuse_or_upload_source(
+                UPLOAD,
+                "p",
+                HASH,
+                Bytes::from_static(&[1, 2, 3]),
+                reuse,
+                &|event| {
+                    events.lock().expect("the event list").push(match event {
+                        SourceUploadEvent::Resend { offset, .. } => format!("resend {offset}"),
+                        SourceUploadEvent::LookupResend { .. } => "lookup resend".to_string(),
+                        SourceUploadEvent::Reused { store_path } => format!("reused {store_path}"),
+                        SourceUploadEvent::Waiting { .. } => "waiting".to_string(),
+                        SourceUploadEvent::Uploading { reason } => format!("uploading: {reason}"),
+                    });
+                },
+            )
+            .await
+    }
+
+    async fn methods(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .expect("the requests are recorded")
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.url.path()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_source_the_project_holds_is_reused_and_nothing_is_uploaded() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .and(query_param("project", "p"))
+            .and(query_param("claim", "true"))
+            .and(query_param("wait", "0"))
+            .respond_with(lookup("present"))
+            .mount(&server)
+            .await;
+        let events = recorder();
+
+        let submission = submit(&server, FIVE_MINUTES, &events).await.unwrap();
+
+        assert_eq!(
+            submission,
+            SourceSubmission::Reused {
+                store_path: "/nix/store/abc-source".into()
+            }
+        );
+        assert_eq!(methods(&server).await, [format!("GET {LOOKUP_PATH}")]);
+        assert_eq!(
+            events.into_inner().unwrap(),
+            ["reused /nix/store/abc-source"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_source_is_uploaded_after_the_claim() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .and(query_param("claim", "true"))
+            .respond_with(lookup("absent"))
+            .mount(&server)
+            .await;
+        mount_chunk_upload(&server).await;
+        let events = recorder();
+
+        let submission = submit(&server, FIVE_MINUTES, &events).await.unwrap();
+
+        assert_eq!(submission, SourceSubmission::Uploaded);
+        assert_eq!(
+            methods(&server).await,
+            [format!("GET {LOOKUP_PATH}"), format!("PUT {CHUNK_PATH}")]
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests[1].body, [1, 2, 3]);
+        assert!(events.into_inner().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upload_in_flight_is_waited_for_and_then_reused() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .and(query_param("wait", "0"))
+            .respond_with(lookup("in_flight"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .and(query_param("wait", "60"))
+            .respond_with(lookup("present"))
+            .mount(&server)
+            .await;
+        let events = recorder();
+
+        let submission = submit(&server, FIVE_MINUTES, &events).await.unwrap();
+
+        assert!(matches!(submission, SourceSubmission::Reused { .. }));
+        assert_eq!(
+            methods(&server).await,
+            [format!("GET {LOOKUP_PATH}"), format!("GET {LOOKUP_PATH}")]
+        );
+        assert_eq!(
+            events.into_inner().unwrap(),
+            ["waiting", "reused /nix/store/abc-source"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_uploader_that_died_leaves_the_upload_to_the_waiter() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .respond_with(lookup("in_flight"))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .respond_with(lookup("absent"))
+            .mount(&server)
+            .await;
+        mount_chunk_upload(&server).await;
+        let events = recorder();
+
+        let submission = submit(&server, FIVE_MINUTES, &events).await.unwrap();
+
+        assert_eq!(submission, SourceSubmission::Uploaded);
+        assert_eq!(
+            methods(&server).await,
+            [
+                format!("GET {LOOKUP_PATH}"),
+                format!("GET {LOOKUP_PATH}"),
+                format!("GET {LOOKUP_PATH}"),
+                format!("PUT {CHUNK_PATH}")
+            ]
+        );
+        assert_eq!(
+            events.into_inner().unwrap(),
+            [
+                "waiting",
+                "waiting",
+                "uploading: the other upload of this source ended without a record"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_runs_out_ends_in_an_upload() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .respond_with(lookup("in_flight"))
+            .mount(&server)
+            .await;
+        mount_chunk_upload(&server).await;
+        let events = recorder();
+
+        let submission = submit(&server, SourceReuse::WaitUpTo(Duration::ZERO), &events)
+            .await
+            .unwrap();
+
+        assert_eq!(submission, SourceSubmission::Uploaded);
+        assert_eq!(
+            methods(&server).await,
+            [format!("GET {LOOKUP_PATH}"), format!("PUT {CHUNK_PATH}")]
+        );
+        assert_eq!(
+            events.into_inner().unwrap(),
+            ["uploading: the other upload of this source did not end in time"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_lookup_gets_the_upload_as_before() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": true, "message": "Not Found"
+            })))
+            .mount(&server)
+            .await;
+        mount_chunk_upload(&server).await;
+        let events = recorder();
+
+        let submission = submit(&server, FIVE_MINUTES, &events).await.unwrap();
+
+        assert_eq!(submission, SourceSubmission::Uploaded);
+        assert_eq!(
+            methods(&server).await,
+            [format!("GET {LOOKUP_PATH}"), format!("PUT {CHUNK_PATH}")]
+        );
+        assert_eq!(
+            events.into_inner().unwrap(),
+            ["uploading: this server does not look sources up by hash"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reuse_turned_off_uploads_without_a_lookup() {
+        let server = MockServer::start().await;
+        mount_chunk_upload(&server).await;
+        let events = recorder();
+
+        let submission = submit(&server, SourceReuse::Never, &events).await.unwrap();
+
+        assert_eq!(submission, SourceSubmission::Uploaded);
+        assert_eq!(methods(&server).await, [format!("PUT {CHUNK_PATH}")]);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_refused_by_the_rate_limit_is_sent_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(LOOKUP_PATH))
+            .respond_with(lookup("present"))
+            .mount(&server)
+            .await;
+        let events = recorder();
+
+        let submission = submit(&server, FIVE_MINUTES, &events).await.unwrap();
+
+        assert!(matches!(submission, SourceSubmission::Reused { .. }));
+        assert_eq!(
+            events.into_inner().unwrap(),
+            ["lookup resend", "reused /nix/store/abc-source"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_keeps_no_bytes_of_a_chunk_stalls_the_upload() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(CHUNK_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "error": false, "message": { "received": 0 }
+            })))
+            .mount(&server)
+            .await;
+        let events = recorder();
+
+        let error = submit(&server, SourceReuse::Never, &events)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                SourceUploadError::Stalled {
+                    received: 0,
+                    total: 3
+                }
+            ),
+            "{error}"
+        );
+    }
+}

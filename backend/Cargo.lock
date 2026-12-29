@@ -3276,6 +3276,7 @@ dependencies = [
  "anyhow",
  "async-compression",
  "async-trait",
+ "blake3",
  "bytes",
  "futures",
  "gradient-daemon",

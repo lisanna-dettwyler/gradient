@@ -291,6 +291,41 @@ impl<R: AsyncRead + Unpin> AsyncRead for Sha256AndByteCountReaderWithClaimedSize
     }
 }
 
+/// Hashes what passes through with blake3: the content identity of an uploaded source NAR that
+/// the CLI computes the same way, so a later build request of the same source can name it.
+pub(crate) struct Blake3Reader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+}
+
+impl<R> Blake3Reader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    /// The reader and the lowercase hex digest of everything read through it.
+    pub(crate) fn into_reader_and_hex(self) -> (R, String) {
+        (self.inner, self.hasher.finalize().to_hex().to_string())
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Blake3Reader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+        this.hasher.update(&buf.filled()[before..]);
+        Poll::Ready(Ok(()))
+    }
+}
+
 const NIX32_HASH_PART_CHARACTER_LENGTH: usize = 32;
 
 /// The last 31 bytes of the previous chunk stay in a buffer. The scanner can find hash parts that span two chunks this way. There is one nix32 alphabet check per byte. One set lookup per complete 32-byte window.

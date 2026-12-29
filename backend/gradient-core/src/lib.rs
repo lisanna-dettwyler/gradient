@@ -9,6 +9,7 @@ pub mod cache_creation_limit;
 pub mod extensions;
 pub mod finalized_source_uploads;
 pub mod login_provider;
+pub mod source_uploads_in_flight;
 pub mod state_root;
 pub mod upstream;
 pub mod upstream_source;
@@ -621,6 +622,7 @@ pub async fn init_state(
             github_app_page_url: Default::default(),
             manifest_state: Default::default(),
             finalized_source_uploads: Default::default(),
+            source_uploads_in_flight: Default::default(),
             pending_credentials: Default::default(),
             upstream_query,
             cache_client_query_permits: Arc::new(tokio::sync::Semaphore::new(

@@ -736,7 +736,8 @@ pub(crate) fn source_upload_api(limits: &BodyLimits) -> OpenApiRouter<Arc<Server
                     routes!(build_requests::source::source_chunk),
                     NAR_UPLOAD_CHUNK_LIMIT,
                 ))
-                .routes(routes!(build_requests::source::source_finalize)),
+                .routes(routes!(build_requests::source::source_finalize))
+                .routes(routes!(build_requests::source::source_lookup)),
         ),
         BEARER,
     )

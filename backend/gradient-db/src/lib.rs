@@ -43,6 +43,7 @@ pub mod evaluation_channel_pins;
 pub mod evaluation_hold_queries;
 pub mod evaluations;
 pub mod exec_jobs;
+pub mod finalized_source_nars;
 pub mod flake_input_overrides;
 pub mod flake_input_sources;
 pub mod flake_output_nodes;

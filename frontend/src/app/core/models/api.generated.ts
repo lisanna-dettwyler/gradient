@@ -3167,7 +3167,16 @@ export interface SourceFinalize {
   source?: BaseCommitRequest | null;
   rev?: string | null;
   last_modified?: number | null;
+  source_hash?: string | null;
 }
+
+export interface SourceLookupResponse {
+  state: SourceLookupState;
+  store_path?: string | null;
+  nar_size?: number | null;
+}
+
+export type SourceLookupState = "present" | "in_flight" | "absent";
 
 export interface SourceUploadForm {
   nar: string;

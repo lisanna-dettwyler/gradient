@@ -189,6 +189,7 @@ impl TestState {
                 github_app_page_url: Default::default(),
                 manifest_state: Default::default(),
                 finalized_source_uploads: Default::default(),
+                source_uploads_in_flight: Default::default(),
                 pending_credentials: Default::default(),
                 upstream_query: Arc::new(gradient_core::upstream::UpstreamQueryLimits::new(
                     32, 128,

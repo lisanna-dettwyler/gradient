@@ -6,7 +6,7 @@
 
 use super::dispatch::{
     BuildRequestOptions, DispatchResponse, check_build_request_before_archive,
-    finalize_build_request,
+    finalize_build_request, queue_build_request_for_recorded_source,
 };
 use super::refusal::BuildRequestRefusal;
 use crate::access::{ProjectAccess, load_project};
@@ -27,17 +27,23 @@ use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, State};
-pub use gradient_api_types::SourceFinalize;
+pub use gradient_api_types::{SourceFinalize, SourceLookupResponse, SourceLookupState};
 use gradient_core::ServerState;
+use gradient_core::source_uploads_in_flight::Claim;
+use gradient_db::DbContext;
 use gradient_db::chunked_upload_queries::{
     ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches,
     delete_idle_uploads_of_owner, find_chunked_upload, sum_received_bytes,
 };
+use gradient_db::finalized_source_nars::{
+    FinalizedSourceNar, delete_finalized_source_nar, find_finalized_source_nar,
+};
+use gradient_db::store_path_content_variant_reader_choice::highest_ranked_trusted_content_variant_by_store_path_hash_for_project;
 use gradient_storage::NarStore;
-use gradient_types::BaseResponse;
+use gradient_types::{BaseResponse, MProject, StorePath};
 use serde::Deserialize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// A staged source upload nothing touched for this long is a leftover: a client still sending
@@ -45,6 +51,13 @@ use uuid::Uuid;
 const IDLE_STAGED_UPLOAD: Duration = Duration::from_secs(60 * 60);
 /// A full staged budget is a capacity condition: the client resends the chunk after this.
 const STAGED_BUDGET_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// A lookup waits for an upload in flight at most this long per request; the client asks again.
+const LOOKUP_WAIT_AT_MOST: Duration = Duration::from_secs(60);
+/// A waiting lookup looks at the recorded sources again after this, besides at every end of an
+/// upload in flight.
+const LOOKUP_POLL: Duration = Duration::from_secs(2);
+/// The lowercase hex form of a blake3 hash.
+const SOURCE_HASH_HEX_LEN: usize = 64;
 
 #[derive(utoipa::ToSchema)]
 pub struct SourceUploadForm {
@@ -171,14 +184,18 @@ pub struct SourceChunkQuery {
     project: String,
 }
 
+fn upload_owner(sender: &WorkCaller) -> Uuid {
+    match sender {
+        WorkCaller::User(user) => user.id.into_inner(),
+        WorkCaller::ApiKey(key) => key.into_inner(),
+        WorkCaller::Job(job) => job.job.into_inner(),
+    }
+}
+
 fn source_upload_key<'a>(sender: &WorkCaller, upload: &'a str) -> ChunkedUploadKey<'a> {
     ChunkedUploadKey {
         kind: UploadKind::Source,
-        owner: match sender {
-            WorkCaller::User(user) => user.id.into_inner(),
-            WorkCaller::ApiKey(key) => key.into_inner(),
-            WorkCaller::Job(job) => job.job.into_inner(),
-        },
+        owner: upload_owner(sender),
         name: upload,
     }
 }
@@ -188,6 +205,150 @@ fn require_safe_upload_id(upload: &str) -> WebResult<()> {
         return Err(BuildRequestRefusal::InvalidUploadId.into());
     }
     Ok(())
+}
+
+fn is_source_hash(hash: &str) -> bool {
+    hash.len() == SOURCE_HASH_HEX_LEN
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn require_source_hash(hash: &str) -> WebResult<()> {
+    if !is_source_hash(hash) {
+        return Err(BuildRequestRefusal::InvalidSourceHash.into());
+    }
+    Ok(())
+}
+
+/// The content hash a client put in front of its upload id (`<blake3>-<nonce>`, or the bare
+/// hash): the key under which its upload counts as in flight. Only the server's own hash of
+/// the stored NAR names a recorded source, so a wrong prefix delays other callers at most.
+fn content_hash_of_upload_id(upload: &str) -> Option<&str> {
+    let hash = upload.get(..SOURCE_HASH_HEX_LEN)?;
+    let delimited = matches!(
+        upload.as_bytes().get(SOURCE_HASH_HEX_LEN),
+        None | Some(b'-')
+    );
+    (delimited && is_source_hash(hash)).then_some(hash)
+}
+
+/// The recorded source NAR of `hash` in `project` while the project still holds it; a record
+/// whose NAR the garbage collection took is dropped, and the client uploads.
+async fn recorded_source_still_stored(
+    db: &DbContext,
+    project: &MProject,
+    hash: &str,
+) -> WebResult<Option<FinalizedSourceNar>> {
+    let project_id = project.id.into_inner();
+    let Some(recorded) = find_finalized_source_nar(&db.web_db, project_id, hash).await? else {
+        return Ok(None);
+    };
+    let stored = match StorePath::parse_stored_hash(&recorded.store_path) {
+        Ok(store_hash) => !highest_ranked_trusted_content_variant_by_store_path_hash_for_project(
+            &db.web_db,
+            project.id,
+            &[store_hash.to_owned()],
+        )
+        .await?
+        .is_empty(),
+        Err(_) => false,
+    };
+    if stored {
+        return Ok(Some(recorded));
+    }
+    tracing::info!(
+        project = %project.id,
+        hash,
+        store_path = %recorded.store_path,
+        "the recorded source NAR is no longer stored; the record is dropped"
+    );
+    delete_finalized_source_nar(&db.web_db, project_id, hash).await?;
+    Ok(None)
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SourceLookupQuery {
+    pub project: String,
+    /// With `true`, an absent source is marked as in flight for this caller, who uploads it
+    /// next; other callers' lookups then answer `in_flight` until that upload is finalized.
+    #[serde(default)]
+    pub claim: bool,
+    /// Seconds to wait for an upload in flight to end, at most 60; the answer is `in_flight`
+    /// when it has not ended by then.
+    #[serde(default)]
+    pub wait: u64,
+}
+
+#[utoipa::path(
+    get,
+    path = "/build-requests/source/by-hash/{hash}",
+    operation_id = "getBuildRequestSourceByHash",
+    tag = "build-requests",
+    summary = "Ask whether the project already holds a source NAR, by its blake3 hash",
+    description = "A client that packed its source NAR asks here before it uploads.\n`present`: a build request was finalized from this NAR, and the project still holds it; finalize with `source_hash` under a fresh upload id and upload nothing.\n`in_flight`: another caller is uploading or finalizing this NAR; ask again with `wait`, or upload.\n`absent`: upload the NAR. With `claim`, the hash is marked as in flight for this caller on `absent`.\nThe hash is the server's own blake3 of the NAR it stored at an earlier finalize; a record whose NAR is gone answers `absent`.\nUse `triggerEvaluation` on `project`.",
+    params(("hash" = String, Path), SourceLookupQuery),
+    responses((status = OK, description = "Whether the project holds the source NAR", body = SourceLookupResponse), WebError)
+)]
+pub async fn source_lookup(
+    state: State<Arc<ServerState>>,
+    sender: WorkCaller,
+    Extension(api_key): Extension<MaybeApiKey>,
+    Path(hash): Path<String>,
+    Query(query): Query<SourceLookupQuery>,
+) -> WebResult<Json<BaseResponse<SourceLookupResponse>>> {
+    require_source_hash(&hash)?;
+
+    let db = state.db();
+    let project = load_project(
+        &db,
+        sender.caller(api_key.as_ref()),
+        api_key.as_ref(),
+        query.project,
+        ProjectAccess::Require {
+            permission: Permission::TriggerEvaluation,
+            reject_managed: false,
+        },
+    )
+    .await?;
+
+    let owner = upload_owner(&sender);
+    let project_id = project.id.into_inner();
+    let in_flight = &state.memory.source_uploads_in_flight;
+    let deadline =
+        Instant::now() + Duration::from_secs(query.wait.min(LOOKUP_WAIT_AT_MOST.as_secs()));
+    loop {
+        if let Some(recorded) = recorded_source_still_stored(&db, &project, &hash).await? {
+            return Ok(ok_json(SourceLookupResponse {
+                state: SourceLookupState::Present,
+                store_path: Some(recorded.store_path),
+                nar_size: Some(recorded.nar_size),
+            }));
+        }
+        let ended = in_flight.changed();
+        let busy = if query.claim {
+            in_flight.claim(project_id, &hash, owner) == Claim::InFlight
+        } else {
+            in_flight.is_in_flight(project_id, &hash)
+        };
+        if !busy {
+            return Ok(ok_json(SourceLookupResponse {
+                state: SourceLookupState::Absent,
+                store_path: None,
+                nar_size: None,
+            }));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(ok_json(SourceLookupResponse {
+                state: SourceLookupState::InFlight,
+                store_path: None,
+                nar_size: None,
+            }));
+        }
+        let _ = tokio::time::timeout(LOOKUP_POLL.min(deadline - now), ended).await;
+    }
 }
 
 #[utoipa::path(
@@ -220,7 +381,7 @@ pub async fn source_chunk(
         return Err(BuildRequestRefusal::SourceUploadTooLarge { max }.into());
     }
 
-    load_project(
+    let project = load_project(
         &state.0.db(),
         sender.caller(api_key.as_ref()),
         api_key.as_ref(),
@@ -233,6 +394,14 @@ pub async fn source_chunk(
     .await?;
 
     let key = source_upload_key(&sender, &upload);
+    if let Some(hash) = content_hash_of_upload_id(&upload) {
+        // Other callers asking for this source wait for this upload instead of sending it too.
+        state.memory.source_uploads_in_flight.chunk_arrived(
+            project.id.into_inner(),
+            hash,
+            key.owner,
+        );
+    }
     let staged = find_chunked_upload(&state.web_db, key)
         .await?
         .map_or(0, |staged| staged.received_bytes);
@@ -290,7 +459,7 @@ pub async fn source_chunk(
     operation_id = "postBuildRequestSourceFinalize",
     tag = "build-requests",
     summary = "Finalise a chunked source upload and queue an evaluation",
-    description = "Rebuild the staged source NAR for `upload`.\nCompute and sign the `/nix/store/<hash>-source` path of that NAR.\nCreate a `build-request` task for each project on demand.\nEnqueue the evaluation.\nDrop the staged upload.",
+    description = "Rebuild the staged source NAR for `upload`.\nCompute and sign the `/nix/store/<hash>-source` path of that NAR.\nCreate a `build-request` task for each project on demand.\nEnqueue the evaluation.\nDrop the staged upload.\nRecord the NAR's blake3 hash with the stored path for the project.\nWith `source_hash` in the body and no chunks staged under `upload`, enqueue the evaluation on the source NAR recorded for that hash instead (see `GET /build-requests/source/by-hash/{hash}`); `404` when the project holds no such NAR.\nA repeated finalize under the same `upload` gets the reply of the first.",
     params(("upload" = String, Path), SourceQuery),
     request_body = SourceFinalize,
     responses((status = OK, description = "Evaluation queued", body = DispatchResponse), WebError)
@@ -301,7 +470,7 @@ pub async fn source_finalize(
     Extension(api_key): Extension<MaybeApiKey>,
     Path(upload): Path<String>,
     Query(query): Query<SourceQuery>,
-    JsonBody(body): JsonBody<SourceFinalize>,
+    JsonBody(mut body): JsonBody<SourceFinalize>,
 ) -> WebResult<Json<BaseResponse<DispatchResponse>>> {
     require_safe_upload_id(&upload)?;
 
@@ -320,6 +489,7 @@ pub async fn source_finalize(
 
     let key = source_upload_key(&sender, &upload);
     let owner = key.owner;
+    let project_id = project.id.into_inner();
     let not_staged = || BuildRequestRefusal::NoStagedSourceUpload {
         reason: "no chunks arrived for this upload".into(),
     };
@@ -338,9 +508,29 @@ pub async fn source_finalize(
         }
         staged = find_chunked_upload(&state.web_db, key).await?;
     }
+    if staged.is_none()
+        && let Some(hash) = body.source_hash.take()
+    {
+        // Nothing uploaded: the client found the source recorded and builds from it.
+        return finalize_from_recorded_source(state, sender, project, upload, hash, body)
+            .await
+            .map(ok_json);
+    }
     let staged = staged.ok_or_else(not_staged)?;
+    // A finalize refused before it runs ends the upload in flight at once: the callers waiting
+    // for this source upload it themselves instead of waiting for the registry's timeout.
+    let claimed_hash = content_hash_of_upload_id(&upload).map(str::to_owned);
+    let refused = |error: WebError| {
+        if let Some(hash) = &claimed_hash {
+            state
+                .memory
+                .source_uploads_in_flight
+                .ended(project_id, hash, owner);
+        }
+        error
+    };
     if staged.received_bytes == 0 {
-        return Err(BuildRequestRefusal::EmptySourceUpload.into());
+        return Err(refused(BuildRequestRefusal::EmptySourceUpload.into()));
     }
 
     let input_overrides = body
@@ -362,22 +552,28 @@ pub async fn source_finalize(
             session: None,
         },
     )
-    .await?;
+    .await
+    .map_err(refused)?;
     let permit = admit(
         &state.config,
         &state.memory.upload_admission,
         staged.received_bytes,
     )
-    .await?;
+    .await
+    .map_err(refused)?;
     let finalize_reply = state.memory.finalized_source_uploads.start(owner, &upload);
     let response = spawn_detached(&state.shutdown.clone(), async move {
         let key = source_upload_key(&sender, &upload);
         let replies = &state.memory.finalized_source_uploads;
+        let in_flight = &state.memory.source_uploads_in_flight;
         if !delete_chunked_upload_if_try_id_matches(&state.web_db, key, staged.upload_try_id)
             .await?
         {
             replies.failed(owner, &upload);
             return Err(not_staged().into());
+        }
+        if let Some(hash) = &claimed_hash {
+            in_flight.finalizing(project_id, hash, owner);
         }
         let response = finalize_build_request(
             &db,
@@ -397,6 +593,10 @@ pub async fn source_finalize(
             Ok(response) => replies.finished(owner, &upload, &finalize_reply, response),
             Err(_) => replies.failed(owner, &upload),
         }
+        if let Some(hash) = &claimed_hash {
+            // The waiting callers find the record now, or upload after a failed finalize.
+            in_flight.ended(project_id, hash, owner);
+        }
         response
     })
     .await?;
@@ -404,9 +604,63 @@ pub async fn source_finalize(
     Ok(ok_json(response))
 }
 
+/// The build request of a client that uploaded nothing because the project holds the source
+/// NAR of `hash` from an earlier finalize: the same evaluation hand-off as after an upload, the
+/// reply kept for a repeat under the same upload id.
+async fn finalize_from_recorded_source(
+    state: State<Arc<ServerState>>,
+    sender: WorkCaller,
+    project: MProject,
+    upload: String,
+    hash: String,
+    body: SourceFinalize,
+) -> WebResult<DispatchResponse> {
+    require_source_hash(&hash)?;
+    let db = state.db();
+    let owner = upload_owner(&sender);
+    let Some(recorded) = recorded_source_still_stored(&db, &project, &hash).await? else {
+        return Err(BuildRequestRefusal::SourceNotRecorded.into());
+    };
+    let input_overrides = body
+        .input_overrides
+        .into_iter()
+        .map(|o| (o.input_name, o.url))
+        .collect();
+    let options = check_build_request_before_archive(
+        &db,
+        &project,
+        BuildRequestOptions {
+            target: body.target,
+            input_overrides,
+            run: body.run,
+            source: body.source,
+            rev: body.rev,
+            last_modified: body.last_modified,
+            session: None,
+        },
+    )
+    .await?;
+    let finalize_reply = state.memory.finalized_source_uploads.start(owner, &upload);
+    spawn_detached(&state.shutdown.clone(), async move {
+        let replies = &state.memory.finalized_source_uploads;
+        let response = queue_build_request_for_recorded_source(
+            &db, &project, &sender, options, &hash, &recorded,
+        )
+        .await;
+        match &response {
+            Ok(response) => replies.finished(owner, &upload, &finalize_reply, response),
+            Err(_) => replies.failed(owner, &upload),
+        }
+        response
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
-    use super::require_safe_upload_id;
+    use super::{content_hash_of_upload_id, require_safe_upload_id, require_source_hash};
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
     fn upload_id_rejects_path_traversal() {
@@ -415,5 +669,26 @@ mod tests {
         assert!(require_safe_upload_id("a/b").is_err());
         assert!(require_safe_upload_id("..").is_err());
         assert!(require_safe_upload_id("../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn a_source_hash_is_64_lowercase_hex_characters() {
+        assert!(require_source_hash(HASH).is_ok());
+        assert!(require_source_hash(&HASH.to_uppercase()).is_err());
+        assert!(require_source_hash(&HASH[..63]).is_err());
+        assert!(require_source_hash(&format!("{HASH}0")).is_err());
+        assert!(require_source_hash("").is_err());
+    }
+
+    #[test]
+    fn the_upload_id_names_its_content_hash_in_front_of_the_nonce() {
+        assert_eq!(
+            content_hash_of_upload_id(&format!("{HASH}-n0nce")),
+            Some(HASH)
+        );
+        assert_eq!(content_hash_of_upload_id(HASH), Some(HASH));
+        assert_eq!(content_hash_of_upload_id(&format!("{HASH}0-n")), None);
+        assert_eq!(content_hash_of_upload_id(&HASH[..63]), None);
+        assert_eq!(content_hash_of_upload_id("repro-upload"), None);
     }
 }

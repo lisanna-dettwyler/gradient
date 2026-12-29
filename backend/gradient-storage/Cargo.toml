@@ -28,6 +28,7 @@ gradient-util  = { workspace = true }
 
 anyhow                         = { workspace = true }
 async-trait                    = { workspace = true }
+blake3                         = { workspace = true }
 bytes                          = { workspace = true }
 futures                        = { workspace = true }
 h2                             = { workspace = true }

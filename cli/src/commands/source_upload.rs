@@ -10,11 +10,27 @@ use crate::output::{ExitKind, Output};
 use connector::ConnectorError;
 use connector::UploadResend;
 use connector::api::{BaseCommitRequest, DispatchResponse, SourceFinalize};
+use connector::build_requests::{
+    SourceReuse, SourceSubmission, SourceUploadError, SourceUploadEvent,
+};
 use futures::StreamExt as _;
 use harmonia_file_nar::NarByteStream;
 use rand::distr::{Alphanumeric, SampleString};
+use std::ffi::OsStr;
+use std::time::Duration;
 
-const SOURCE_UPLOAD_CHUNK_SIZE: usize = 32 * 1024 * 1024;
+/// While another caller uploads the same source (a CI fan-out on one commit), wait this long
+/// for its upload before uploading too.
+const SOURCE_REUSE_WAIT: Duration = Duration::from_secs(5 * 60);
+/// `GRADIENT_SOURCE_UPLOAD=always` uploads the source without asking the server for it.
+const SOURCE_UPLOAD_ENV: &str = "GRADIENT_SOURCE_UPLOAD";
+
+/// What the uploaded tree is in git's terms: the base commit on the remote, when there is one,
+/// and the checkout's HEAD facts.
+pub(crate) struct SourceIdentity {
+    pub(crate) base: Option<BaseCommitRequest>,
+    pub(crate) checkout: Checkout,
+}
 
 /// The NAR is packed with the same serialiser the server is using. The store path then matches the
 /// server's.
@@ -23,11 +39,14 @@ pub(crate) async fn start_via_nar(
     project: &str,
     entries: &[TrackedFile],
     params: &BuildParams,
-    source: Option<BaseCommitRequest>,
-    checkout: Checkout,
+    identity: SourceIdentity,
     quiet: bool,
     out: Output,
 ) -> DispatchResponse {
+    let SourceIdentity {
+        base: source,
+        checkout,
+    } = identity;
     let staging = tempfile::tempdir()
         .unwrap_or_else(|e| out.err(ExitKind::Api, format!("Failed to create temp dir: {}", e)));
 
@@ -59,7 +78,7 @@ pub(crate) async fn start_via_nar(
 
     if !quiet {
         out.human(format!(
-            "Packed source NAR ({nar_len} bytes) from {file_count} tracked files, uploading..."
+            "Packed source NAR ({nar_len} bytes) from {file_count} tracked files, submitting..."
         ));
     }
 
@@ -68,41 +87,30 @@ pub(crate) async fn start_via_nar(
     // checkout (one commit's CI jobs under one API key) pack the same NAR, so an id made of
     // the content hash alone let them reset each other: the server's byte count fell back to
     // one chunk and every other caller reported a stalled upload. A nonce per call keeps the
-    // staged uploads apart.
+    // staged uploads apart; the hash in front of it tells the server which source the upload
+    // carries, so the other callers wait for it instead of uploading the same NAR.
+    let hash = blake3::hash(&nar).to_hex().to_string();
     let nonce = Alphanumeric.sample_string(&mut rand::rng(), 16);
-    let upload = format!("{}-{nonce}", blake3::hash(&nar).to_hex());
+    let upload = format!("{hash}-{nonce}");
     let nar = bytes::Bytes::from(nar);
     let requests = client.build_requests();
-    let total = nar.len() as u64;
-    let mut offset = 0u64;
-    while offset < total {
-        let end = (offset as usize + SOURCE_UPLOAD_CHUNK_SIZE).min(nar.len());
-        let chunk = nar.slice(offset as usize..end);
-        let on_resend = |resend: &UploadResend| {
-            out.progress(format!(
-                "Source upload: the chunk at offset {offset} of {total} bytes got {}; sending it again in {} s (attempt {} failed)",
-                resend.reason,
-                resend.wait.as_secs(),
-                resend.attempt
-            ));
-        };
-        match requests
-            .upload_source_chunk(&upload, project, offset, chunk, &on_resend)
-            .await
-        {
-            Ok(received) if received > offset => offset = received,
-            Ok(received) => out.err(
-                ExitKind::Api,
-                format!("Source upload stalled: server stayed at {received} of {total} bytes"),
-            ),
-            Err(e) => out.err(
-                ExitKind::from(&e),
-                upload_error_message(&e, nar_len, file_count, project),
-            ),
-        }
+    let reuse = source_reuse(std::env::var_os(SOURCE_UPLOAD_ENV).as_deref());
+    if reuse == SourceReuse::Never {
+        out.progress(format!(
+            "{SOURCE_UPLOAD_ENV}=always: the source NAR is uploaded without asking the server for it."
+        ));
     }
+    let on_event = |event: SourceUploadEvent<'_>| report_source_upload_event(event, &out);
+    let submission = requests
+        .reuse_or_upload_source(&upload, project, &hash, nar.clone(), reuse, &on_event)
+        .await
+        .unwrap_or_else(|e| fail_source_upload(e, nar_len, file_count, project, &out));
+    let source_hash = match submission {
+        SourceSubmission::Reused { .. } => Some(hash.clone()),
+        SourceSubmission::Uploaded => None,
+    };
 
-    let body = |checkout: &Checkout| SourceFinalize {
+    let body = |checkout: &Checkout, source_hash: Option<String>| SourceFinalize {
         target: params.target.clone(),
         system: params.system.clone(),
         input_overrides: input_overrides_to_body(&params.overrides),
@@ -110,6 +118,7 @@ pub(crate) async fn start_via_nar(
         source: source.clone(),
         rev: checkout.rev.clone(),
         last_modified: checkout.last_modified,
+        source_hash,
     };
     let finalize_resent = std::sync::atomic::AtomicBool::new(false);
     let on_resend = |resend: &UploadResend| {
@@ -121,22 +130,31 @@ pub(crate) async fn start_via_nar(
             resend.attempt
         ));
     };
-    let result = match requests
-        .finalize_source(&upload, project, body(&checkout), &on_resend)
-        .await
+    let finalize =
+        |body: SourceFinalize| requests.finalize_source(&upload, project, body, &on_resend);
+    let mut result = finalize(body(&checkout, source_hash.clone())).await;
+    if source_hash.is_some() && result.as_ref().is_err_and(is_source_not_recorded_refusal) {
+        // The record went between the lookup and the finalize (the garbage collection took
+        // the NAR): upload after all.
+        out.progress("The server no longer holds the recorded source NAR: uploading it.");
+        requests
+            .upload_source_nar(&upload, project, nar.clone(), &on_event)
+            .await
+            .unwrap_or_else(|e| fail_source_upload(e, nar_len, file_count, project, &out));
+        result = finalize(body(&checkout, None)).await;
+    }
+    if checkout != Checkout::default()
+        && result
+            .as_ref()
+            .is_err_and(is_unknown_checkout_fields_refusal)
     {
         // A server from before named checkouts refuses the two fields outright; it still
         // takes the upload the old way, where the flake has no `rev` and `lastModified`.
-        Err(e) if is_unknown_checkout_fields_refusal(&e) && checkout != Checkout::default() => {
-            out.progress(
-                "The server does not take the checkout's commit and time yet: the remote evaluation reads self.rev and self.lastModified as unset.",
-            );
-            requests
-                .finalize_source(&upload, project, body(&Checkout::default()), &on_resend)
-                .await
-        }
-        other => other,
-    };
+        out.progress(
+            "The server does not take the checkout's commit and time yet: the remote evaluation reads self.rev and self.lastModified as unset.",
+        );
+        result = finalize(body(&Checkout::default(), None)).await;
+    }
     match result {
         Ok(d) => d,
         // The staged upload is gone after a finalize whose reply never reached us: a server
@@ -158,6 +176,70 @@ pub(crate) async fn start_via_nar(
             upload_error_message(&e, nar_len, file_count, project),
         ),
     }
+}
+
+/// Whether `GRADIENT_SOURCE_UPLOAD` turns the reuse of a source the server holds off.
+fn source_reuse(setting: Option<&OsStr>) -> SourceReuse {
+    match setting.and_then(OsStr::to_str) {
+        Some(value) if value.eq_ignore_ascii_case("always") => SourceReuse::Never,
+        _ => SourceReuse::WaitUpTo(SOURCE_REUSE_WAIT),
+    }
+}
+
+fn fail_source_upload<T>(
+    error: SourceUploadError,
+    nar_len: usize,
+    file_count: usize,
+    project: &str,
+    out: &Output,
+) -> T {
+    match error {
+        SourceUploadError::Stalled { .. } => out.err(ExitKind::Api, error.to_string()),
+        SourceUploadError::Connector(e) => out.err(
+            ExitKind::from(&e),
+            upload_error_message(&e, nar_len, file_count, project),
+        ),
+    }
+}
+
+fn report_source_upload_event(event: SourceUploadEvent<'_>, out: &Output) {
+    match event {
+        SourceUploadEvent::Resend {
+            offset,
+            total,
+            resend,
+        } => out.progress(format!(
+            "Source upload: the chunk at offset {offset} of {total} bytes got {}; sending it again in {} s (attempt {} failed)",
+            resend.reason,
+            resend.wait.as_secs(),
+            resend.attempt
+        )),
+        SourceUploadEvent::LookupResend { resend } => out.progress(format!(
+            "Source lookup: the request got {}; sending it again in {} s (attempt {} failed)",
+            resend.reason,
+            resend.wait.as_secs(),
+            resend.attempt
+        )),
+        SourceUploadEvent::Reused { store_path } => out.progress(format!(
+            "The server already holds this source NAR as {store_path}: nothing to upload."
+        )),
+        SourceUploadEvent::Waiting { elapsed, bound } => out.progress(format!(
+            "Another upload of this source NAR is in progress: waiting for it ({} s of up to {} s).",
+            elapsed.as_secs(),
+            bound.as_secs()
+        )),
+        SourceUploadEvent::Uploading { reason } => {
+            out.progress(format!("Uploading the source NAR: {reason}."))
+        }
+    }
+}
+
+fn is_source_not_recorded_refusal(err: &ConnectorError) -> bool {
+    matches!(
+        err,
+        ConnectorError::Api { status, message }
+            if status.as_u16() == 404 && message.contains("no recorded source NAR")
+    )
 }
 
 fn is_no_staged_upload_refusal(err: &ConnectorError) -> bool {
@@ -285,6 +367,31 @@ mod tests {
         assert!(!is_no_staged_upload_refusal(&ConnectorError::Unauthorized(
             None
         )));
+    }
+
+    #[test]
+    fn the_source_is_reused_unless_the_environment_says_always_upload() {
+        assert_eq!(source_reuse(None), SourceReuse::WaitUpTo(SOURCE_REUSE_WAIT));
+        assert_eq!(
+            source_reuse(Some(OsStr::new("never"))),
+            SourceReuse::WaitUpTo(SOURCE_REUSE_WAIT)
+        );
+        assert_eq!(source_reuse(Some(OsStr::new("always"))), SourceReuse::Never);
+        assert_eq!(source_reuse(Some(OsStr::new("ALWAYS"))), SourceReuse::Never);
+    }
+
+    #[test]
+    fn a_source_record_the_server_dropped_is_recognised() {
+        let refusal = ConnectorError::Api {
+            status: StatusCode::NOT_FOUND,
+            message: "no recorded source NAR for this hash in the project: upload the source and finalize without `source_hash`".to_string(),
+        };
+        assert!(is_source_not_recorded_refusal(&refusal));
+        let other = ConnectorError::Api {
+            status: StatusCode::NOT_FOUND,
+            message: "project not found".to_string(),
+        };
+        assert!(!is_source_not_recorded_refusal(&other));
     }
 
     #[test]
