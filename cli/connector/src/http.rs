@@ -105,35 +105,63 @@ pub(crate) async fn json_lines<T: DeserializeOwned + Send + 'static>(
     }))
 }
 
-/// A `503` (upload budget full) or `429` (request rate limit) with `Retry-After` is resent after
-/// that delay, at least one second since the rate limit rounds sub-second waits down to `0`.
-/// Wait times over one minute return an error.
+/// Sends an upload request again when the answer asks for it. A `503` (upload budget full) or
+/// `429` (request rate limit) is resent after its `Retry-After` delay, or after 1, 2, 4 ... 30
+/// seconds without one, at least one second since the rate limit rounds sub-second waits down to
+/// `0`. The rate limit answers before it reads the body, and a reverse proxy in front of the
+/// server turns that early close into a `502` for the client, so a `502` or `504` is resent the
+/// same way, as is a transport error with no response at all (the connection reset or closed
+/// mid-body). Every attempt builds the same request again: a chunk is sent at the same offset.
+/// Wait times over one minute, or [`ATTEMPTS`] failures, return the last response or error; any
+/// other status returns at once, so a staged upload that no longer exists (`404`) ends the loop.
 pub(crate) async fn send_upload(
     timer: &TransferNoProgressTimer,
     build: impl Fn() -> Result<RequestBuilder, ConnectorError>,
 ) -> Result<Response, ConnectorError> {
-    const ATTEMPTS: u32 = 20;
+    const ATTEMPTS: u32 = 30;
     const LONGEST_WAIT_SECS: u64 = 60;
     let mut attempt = 1;
     loop {
-        let resp = timer
+        let (sent, wait) = match timer
             .send_request_and_timeout_when_no_progress_for_idle_limit(build()?)
-            .await?;
-        let wait = matches!(
-            resp.status(),
-            reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::TOO_MANY_REQUESTS
-        )
-        .then(|| resp.headers().get(reqwest::header::RETRY_AFTER))
-        .flatten()
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+            .await
+        {
+            Ok(resp) => {
+                let asked_to_wait = matches!(
+                    resp.status(),
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        | reqwest::StatusCode::TOO_MANY_REQUESTS
+                        | reqwest::StatusCode::BAD_GATEWAY
+                        | reqwest::StatusCode::GATEWAY_TIMEOUT
+                );
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+                let wait = asked_to_wait.then(|| retry_after.unwrap_or_else(|| backoff_secs(attempt)));
+                (Ok(resp), wait)
+            }
+            Err(ConnectorError::Transport(e)) if !e.is_builder() => {
+                (Err(ConnectorError::Transport(e)), Some(backoff_secs(attempt)))
+            }
+            Err(ConnectorError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                (Err(ConnectorError::Io(e)), Some(backoff_secs(attempt)))
+            }
+            Err(e) => return Err(e),
+        };
         match wait {
             Some(secs) if attempt < ATTEMPTS && secs <= LONGEST_WAIT_SECS => {
                 tokio::time::sleep(std::time::Duration::from_secs(secs.max(1))).await;
                 attempt += 1;
             }
-            _ => return Ok(resp),
+            _ => return sent,
         }
     }
+}
+
+/// 1, 2, 4 ... 30 seconds for the attempt number (from 1).
+fn backoff_secs(attempt: u32) -> u64 {
+    (1u64 << attempt.saturating_sub(1).min(5)).min(30)
 }
 
 #[derive(Clone)]
