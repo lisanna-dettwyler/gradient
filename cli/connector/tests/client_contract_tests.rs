@@ -3,12 +3,14 @@
 
 use connector::Client;
 use connector::api_keys::ProjectOrCacheOwner;
+use connector::build_requests::SourceReuse;
 use connector::git_host_connections::GitHostConnectionSetOwner;
 use connector::webhooks::WebhookResource;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers};
 
 const ID: &str = "0191a7c0-0000-7000-8000-000000000001";
@@ -392,7 +394,17 @@ async fn call_every_function(client: &Client) -> Vec<(&'static str, Option<Strin
         logout(),
     );
     record_call_errors!(calls, "build_requests", client.build_requests();
+        lookup_source(ID, ID, Some(ID), Duration::ZERO, &|_| {}),
         upload_source_chunk(ID, ID, 0, "a".into(), &|_| {}),
+        upload_source_nar(ID, ID, "a".into(), &|_| {}),
+        reuse_or_upload_source(
+            ID,
+            ID,
+            ID,
+            || "a".into(),
+            SourceReuse::WaitUpTo(Duration::ZERO),
+            &|_| {}
+        ),
         finalize_source(ID, ID, body(), &|_| {}),
     );
     record_call_errors!(calls, "builds", client.builds();
