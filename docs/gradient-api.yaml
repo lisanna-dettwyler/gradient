@@ -51,7 +51,12 @@ info:
     | cache-inspect | `/cache/{cache}/{ls,serve}/*` | 1 req / 333 ms | 180 |
     | cache-log | `/cache/{cache}/log/*` | 1 req / 333 ms | 900 |
     | cache-upload | `POST /caches/{cache}/nars`, `PUT /caches/{cache}/nars/{hash}/chunk`, `POST /caches/{cache}/nars/{hash}/finalize` | 1 req / 2 ms | 10000 |
+    | source-upload | `POST /build-requests/source`, `PUT /build-requests/source/{upload}/chunk`, `POST /build-requests/source/{upload}/finalize` | 1 req / 2 ms | 10000 |
     | default | everything else | 1 req / 200 ms | 150 |
+
+    A refusal on an upload route (`429`, `503`, `413`, `401`) leaves after the server has read the
+    request body, so a reverse proxy that streams the body relays the status and its `Retry-After`
+    instead of answering `502 Bad Gateway` on a closed upstream connection.
 
     Client IP is taken from `X-Forwarded-For` / `X-Real-IP` (deployments are
     expected behind a reverse proxy), falling back to the connection peer IP.
