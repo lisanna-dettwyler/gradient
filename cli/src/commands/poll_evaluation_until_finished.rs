@@ -12,6 +12,26 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const WATCH_POLL: Duration = Duration::from_secs(5);
+const LONGEST_RETRY_WAIT_SECS: u64 = 30;
+
+/// The wait before the next attempt of a request that failed `failed` times in a row with a
+/// transient error: 2, 4, 8, 16, then 30 seconds, cut to a random 50-100 % of that. `fraction`
+/// is the random part, from `0.0` to `1.0`.
+///
+/// Many clients of one API key lose the server at the same moment, on a restart or when the key
+/// reaches its request rate limit. The limit answers `429` with a wait of zero seconds as soon as
+/// one request fits again, so a fixed wait sends every client back in the same second, and most
+/// get the next `429`. The random part spreads them out, and the growing wait takes load off a
+/// server that keeps refusing.
+pub(crate) fn retry_wait(failed: u32, fraction: f64) -> Duration {
+    let longest = (1u64 << failed.clamp(1, 5)).min(LONGEST_RETRY_WAIT_SECS);
+    Duration::from_secs(longest).mul_f64(0.5 + fraction.clamp(0.0, 1.0) / 2.0)
+}
+
+/// [`retry_wait`] with a random part of its own.
+pub(crate) fn random_retry_wait(failed: u32) -> Duration {
+    retry_wait(failed, rand::random::<f64>())
+}
 
 pub async fn retry_read<T, Reply>(
     read: impl Fn() -> Reply,
@@ -20,14 +40,15 @@ pub async fn retry_read<T, Reply>(
 where
     Reply: Future<Output = Result<T, ConnectorError>>,
 {
-    let mut notice_shown = false;
+    let mut failed: u32 = 0;
     loop {
         match read().await {
             Err(e) if e.is_transient() => {
-                if !std::mem::replace(&mut notice_shown, true) {
+                if failed == 0 {
                     out.progress(format!("The server did not answer: {e}. Trying again..."));
                 }
-                tokio::time::sleep(WATCH_POLL).await;
+                failed = failed.saturating_add(1);
+                tokio::time::sleep(random_retry_wait(failed)).await;
             }
             settled => return settled,
         }
@@ -136,5 +157,40 @@ pub async fn print_status_changes_and_exit(
                 timeout.unwrap_or_default().as_secs()
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_retry_wait_doubles_up_to_thirty_seconds() {
+        let longest: Vec<u64> = (1..=7)
+            .map(|failed| retry_wait(failed, 1.0).as_secs())
+            .collect();
+        assert_eq!(longest, [2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(retry_wait(u32::MAX, 1.0), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_random_part_keeps_at_least_half_of_the_wait() {
+        assert_eq!(retry_wait(1, 0.0), Duration::from_secs(1));
+        assert_eq!(retry_wait(3, 0.5), Duration::from_secs(6));
+        assert_eq!(retry_wait(5, 0.0), Duration::from_secs(15));
+        // a fraction outside 0..=1 cannot shorten or lengthen the wait past its bounds
+        assert_eq!(retry_wait(2, -1.0), Duration::from_secs(2));
+        assert_eq!(retry_wait(2, 7.0), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn random_waits_stay_inside_their_bounds() {
+        for failed in 1..=6 {
+            let longest = retry_wait(failed, 1.0);
+            for _ in 0..200 {
+                let wait = random_retry_wait(failed);
+                assert!(wait >= longest / 2 && wait <= longest, "{failed}: {wait:?}");
+            }
+        }
     }
 }

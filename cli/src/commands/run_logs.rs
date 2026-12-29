@@ -15,7 +15,10 @@ use std::pin::Pin;
 use std::process::exit;
 use std::time::Duration;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the exec jobs of the evaluation are read, and each running job's new output. Two
+/// requests per interval for as long as the job runs: with hundreds of `gradient run` calls on
+/// one API key this is the key's request rate.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 struct FollowedJob {
     id: String,

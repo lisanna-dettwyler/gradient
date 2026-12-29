@@ -18,7 +18,8 @@ use connector::api::{ExecJobStatus, ExecJobSummary, RunOptions};
 use std::io::IsTerminal;
 use std::time::Duration;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the exec jobs of the evaluation are read while they wait to start.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_TARGET: &str = ".#default";
 const LAST_MESSAGES_WAIT: Duration = Duration::from_secs(5);
 pub(crate) use crate::commands::interrupt::INTERRUPTED_EXIT_CODE;

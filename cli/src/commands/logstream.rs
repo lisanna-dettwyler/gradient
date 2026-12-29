@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use crate::commands::poll_evaluation_until_finished::retry_read;
+use crate::commands::poll_evaluation_until_finished::{random_retry_wait, retry_read};
 use crate::logfmt;
 use crate::output::Output;
 use crate::tui::watch::eval_is_terminal;
@@ -15,14 +15,17 @@ use futures::pin_mut;
 use std::collections::HashSet;
 use std::time::Duration;
 
-const MAX_REOPEN_DELAY_SECS: u64 = 30;
+/// How often a followed evaluation's messages are read while its build log streams. Every
+/// follower of an evaluation sends this request for as long as the evaluation runs, so with
+/// hundreds of `gradient build` calls on one API key it is most of that key's request rate.
+const MESSAGES_POLL: Duration = Duration::from_secs(5);
 
 /// Streams the logs of an evaluation until the evaluation ends. The stream gives up after its
 /// own reconnect attempts when the server keeps answering with a transient error: its request
 /// rate limit (`429`, a CI fan-out of many `gradient build` calls on one API key), a `5xx` or a
 /// dropped connection. This then reads the evaluation and opens the stream again while the
-/// evaluation is still running, waiting 1, 2, 4 ... 30 seconds between attempts; a permanent
-/// error ends the stream with that error.
+/// evaluation is still running, waiting up to 2, 4, 8, 16, then 30 seconds between attempts
+/// (see [`random_retry_wait`]); a permanent error ends the stream with that error.
 pub async fn stream_eval_logs_while_running(
     client: &connector::Client,
     evaluation: &str,
@@ -41,13 +44,9 @@ pub async fn stream_eval_logs_while_running(
             return Ok(());
         }
         out.progress(reconnect_notice(&error));
-        tokio::time::sleep(reopen_delay(reopened)).await;
-        reopened += 1;
+        reopened = reopened.saturating_add(1);
+        tokio::time::sleep(random_retry_wait(reopened)).await;
     }
-}
-
-fn reopen_delay(attempt: u32) -> Duration {
-    Duration::from_secs((1u64 << attempt.min(6)).min(MAX_REOPEN_DELAY_SECS))
 }
 
 pub async fn stream_eval_logs(
@@ -64,7 +63,7 @@ pub async fn stream_eval_logs(
     let mut seen: HashSet<String> = HashSet::new();
     let mut filter =
         logfmt::StreamingTerminalEscapeSequenceFilter::new(logfmt::stdout_filter_mode());
-    let mut messages = tokio::time::interval(Duration::from_millis(1500));
+    let mut messages = tokio::time::interval(MESSAGES_POLL);
 
     let outcome = loop {
         tokio::select! {
