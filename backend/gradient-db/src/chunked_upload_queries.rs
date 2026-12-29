@@ -90,6 +90,13 @@ crate::sql! {
          RETURNING upload_try_id",
         params = [Int(86400)];
 
+    DELETE_IDLE_UPLOADS_OF_OWNER =
+        "DELETE FROM chunked_uploads \
+         WHERE kind = $1::int2 AND owner = $2::uuid \
+           AND updated_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => $3::int8) \
+         RETURNING upload_try_id",
+        params = [Int(1), NewUuid, Int(3600)];
+
     GET_CHUNKED_UPLOAD_TRY_IDS = "SELECT upload_try_id FROM chunked_uploads",
         params = [];
 }
@@ -225,6 +232,27 @@ pub async fn delete_stale_uploads<C: ConnectionTrait>(
         .iter()
         .map(|row| row.try_get("", "upload_try_id"))
         .collect()
+}
+
+/// Drops one owner's unfinished uploads that received nothing for `idle`, and returns their try
+/// ids, whose stored chunks the caller deletes. A client that still sends chunks updates its
+/// upload with each one; a client that resends a finalize for up to half an hour does not.
+pub async fn delete_idle_uploads_of_owner<C: ConnectionTrait>(
+    db: &C,
+    kind: UploadKind,
+    owner: Uuid,
+    idle: Duration,
+) -> Result<Vec<Uuid>, DbErr> {
+    let secs = i64::try_from(idle.as_secs()).unwrap_or(i64::MAX);
+    db.query_all_raw(DELETE_IDLE_UPLOADS_OF_OWNER.bind([
+        (kind as i16).into(),
+        owner.into(),
+        secs.into(),
+    ]))
+    .await?
+    .iter()
+    .map(|row| row.try_get("", "upload_try_id"))
+    .collect()
 }
 
 pub async fn get_chunked_upload_try_ids<C: ConnectionTrait>(

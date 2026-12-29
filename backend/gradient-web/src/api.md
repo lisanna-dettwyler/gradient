@@ -53,6 +53,9 @@ share the same tier. Clients that exceed their bucket receive HTTP
 A refusal on an upload route (`429`, `503`, `413`, `401`) leaves after the server has read the
 request body, so a reverse proxy that streams the body relays the status and its `Retry-After`
 instead of answering `502 Bad Gateway` on a closed upstream connection.
+A chunk that does not fit the caller's budget for unfinished source uploads
+(`max_source_upload_size`) first drops the caller's uploads idle for an hour; a budget that
+stays full answers `503` with `Retry-After`, while a single upload above the budget answers `413`.
 
 Client IP is taken from `X-Forwarded-For` / `X-Real-IP` (deployments are
 expected behind a reverse proxy), falling back to the connection peer IP.

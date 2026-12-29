@@ -30,14 +30,21 @@ use axum::extract::{Multipart, State};
 pub use gradient_api_types::SourceFinalize;
 use gradient_core::ServerState;
 use gradient_db::chunked_upload_queries::{
-    ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches, find_chunked_upload,
-    sum_received_bytes,
+    ChunkedUploadKey, UploadKind, delete_chunked_upload_if_try_id_matches,
+    delete_idle_uploads_of_owner, find_chunked_upload, sum_received_bytes,
 };
 use gradient_storage::NarStore;
 use gradient_types::BaseResponse;
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
+
+/// A staged source upload nothing touched for this long is a leftover: a client still sending
+/// chunks updates it with each one, and a client resending a finalize gives up after half an hour.
+const IDLE_STAGED_UPLOAD: Duration = Duration::from_secs(60 * 60);
+/// A full staged budget is a capacity condition: the client resends the chunk after this.
+const STAGED_BUDGET_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(utoipa::ToSchema)]
 pub struct SourceUploadForm {
@@ -229,10 +236,40 @@ pub async fn source_chunk(
     let staged = find_chunked_upload(&state.web_db, key)
         .await?
         .map_or(0, |staged| staged.received_bytes);
-    let staged_by_owner = sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?;
-    let max_end = max.saturating_sub(staged_by_owner.saturating_sub(staged));
+    let budget_left =
+        |staged_by_owner: u64| max.saturating_sub(staged_by_owner.saturating_sub(staged));
+    let mut max_end =
+        budget_left(sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?);
     if stated_end > max_end {
-        return Err(BuildRequestRefusal::StagedSourceUploadsTooLarge { max }.into());
+        // The owner's unfinished uploads fill the budget. Most of them are leftovers of cut
+        // uploads: a CI step that died keeps what it sent for the partial TTL, and a CI account
+        // runs dozens of steps per commit. Drop the ones idle for an hour (longer than a client
+        // resends a chunk or a finalize), then measure again; a budget that stays full is a
+        // capacity condition the client waits out, not an oversized upload.
+        let idle = delete_idle_uploads_of_owner(
+            &state.web_db,
+            UploadKind::Source,
+            key.owner,
+            IDLE_STAGED_UPLOAD,
+        )
+        .await?;
+        if !idle.is_empty() {
+            tracing::info!(owner = %key.owner, dropped = idle.len(), "staged source uploads over the budget; idle ones dropped");
+            let nar_storage = state.nar_storage.clone();
+            state.shutdown.spawn(async move {
+                for upload_try_id in idle {
+                    delete_stored_chunks(&nar_storage, upload_try_id).await;
+                }
+            });
+            max_end = budget_left(
+                sum_received_bytes(&state.web_db, UploadKind::Source, key.owner).await?,
+            );
+        }
+        if stated_end > max_end {
+            return Err(WebError::UploadBusy {
+                retry_after: STAGED_BUDGET_RETRY_AFTER,
+            });
+        }
     }
     let received = write_chunk_at_offset(
         &state.web_db,
