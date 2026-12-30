@@ -93,6 +93,10 @@ let
       zstd
     ] ++ lib.optionals (!stdenv.hostPlatform.isStatic) [
       git
+    ] ++ lib.optionals withEval [
+      # Only `gradient eval` links libnix. Without it the CLI needs no Nix
+      # build, which is what a first build on macOS would otherwise spend
+      # most of its time on.
       gradient-nix
     ];
   };
