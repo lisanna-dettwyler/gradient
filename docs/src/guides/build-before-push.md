@@ -33,6 +33,22 @@ gradient build .#hello
 | none | The wildcard of the `build-request` task |
 | `.#hello` | `packages.<system>.hello`, with `--system` selecting a different system |
 | `checks.x86_64-linux.*` | Any [wildcard](../reference/wildcards.md) |
+| `members/first#hello` | `packages.<system>.hello` of the flake in the directory `members/first` |
+
+## Flakes in a Directory
+
+A repository can hold more flakes than the one at its top, each with its own `flake.nix` and `flake.lock`.
+
+```sh
+gradient build members/first#hello
+gradient build --dir members/first 'packages.x86_64-linux.hello-*'
+```
+
+- Name the directory in front of `#`, or with `--dir`. Both are relative to the top of the repository, whatever the current directory is.
+- The CLI still uploads the whole repository, and the server reuses an upload of the same files for every directory.
+- The worker evaluates the flake with the `flake.lock` of its directory.
+- Relative inputs such as `inputs.top.url = "path:../";` are read from the upload. Nothing is fetched for them.
+- One build request builds outputs of one flake. Run `gradient build` once per directory.
 
 ## 2. Use the Result
 

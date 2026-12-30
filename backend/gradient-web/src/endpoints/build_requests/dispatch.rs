@@ -133,6 +133,7 @@ pub async fn post_dispatch(
             source: body.source,
             rev: body.rev,
             last_modified: body.last_modified,
+            dir: body.dir,
             session: Some(session),
         },
     )
@@ -173,6 +174,7 @@ pub(super) struct BuildRequestOptions {
     pub source: Option<BaseCommitRequest>,
     pub rev: Option<String>,
     pub last_modified: Option<i64>,
+    pub dir: Option<String>,
     pub session: Option<MUploadSession>,
 }
 
@@ -196,6 +198,30 @@ fn parse_rev(rev: &str) -> Result<Vec<u8>, BuildRequestRefusal> {
         .ok_or(BuildRequestRefusal::InvalidRev)
 }
 
+/// The directory of the flake inside the uploaded source, as the client named it. An empty
+/// name is the top of the source.
+fn parse_flake_dir(dir: Option<String>) -> Result<Option<String>, BuildRequestRefusal> {
+    let Some(dir) = dir.filter(|dir| !dir.is_empty()) else {
+        return Ok(None);
+    };
+    gradient_types::check_flake_dir(&dir).map_err(|e| {
+        BuildRequestRefusal::InvalidFlakeDirectory {
+            reason: e.to_string(),
+        }
+    })?;
+    Ok(Some(dir))
+}
+
+/// The evaluation's repository for an uploaded source: its store path, with the flake's
+/// directory as the `dir` query of a flake reference. The scheduler and the workers split it
+/// again with `RepositoryLocation`, as they do for a repository URL.
+fn source_repository(store_path: &str, flake_dir: Option<&str>) -> String {
+    match flake_dir {
+        Some(dir) => format!("{store_path}?dir={dir}"),
+        None => store_path.to_owned(),
+    }
+}
+
 /// The uploaded tree's commit time, kept on the commit row so that the evaluation can give
 /// the flake the checkout's `lastModified`.
 fn commit_time(seconds: Option<i64>) -> Option<chrono::NaiveDateTime> {
@@ -211,6 +237,7 @@ pub(super) struct AcceptedBuildRequestOptions {
     base: Option<(String, Vec<u8>)>,
     rev: Option<Vec<u8>>,
     last_modified: Option<i64>,
+    flake_dir: Option<String>,
     session: Option<MUploadSession>,
 }
 
@@ -224,6 +251,7 @@ pub(super) async fn check_build_request_before_archive(
     }
     let base = options.source.map(parse_base_commit).transpose()?;
     let rev = options.rev.as_deref().map(parse_rev).transpose()?;
+    let flake_dir = parse_flake_dir(options.dir)?;
     refuse_when_caches_full(&db.web_db, &db.config, project.id).await?;
     Ok(AcceptedBuildRequestOptions {
         target: options.target,
@@ -232,6 +260,7 @@ pub(super) async fn check_build_request_before_archive(
         base,
         rev,
         last_modified: options.last_modified,
+        flake_dir,
         session: options.session,
     })
 }
@@ -317,7 +346,7 @@ pub(super) async fn finalize_build_request<R: AsyncRead + Send + Unpin>(
         project,
         sender,
         BuildRequestSource {
-            repository: stored.full(),
+            repository: source_repository(&stored.full(), options.flake_dir.as_deref()),
             // The checkout's commit, when the client named it: the evaluation then reads the
             // source as `path:<store path>?rev=<commit>&lastModified=<time>`, and `self.rev`
             // and `self.lastModified` match the checkout the client built from.
@@ -376,7 +405,7 @@ pub(super) async fn queue_build_request_for_recorded_source(
         project,
         sender,
         BuildRequestSource {
-            repository: source.store_path.clone(),
+            repository: source_repository(&source.store_path, options.flake_dir.as_deref()),
             commit_hash: options.rev.unwrap_or_else(|| vec![0; COMMIT_HASH_BYTES]),
             committed_at: commit_time(options.last_modified),
             commit_message: format!("Build request {store_hash}"),
@@ -604,6 +633,36 @@ mod tests {
     use super::*;
     use gradient_entity::{EXAMPLE_ORIGINAL_HASH, EXAMPLE_STORED_HASH, RotatedHashMapping};
     use gradient_types::CacheId;
+
+    #[test]
+    fn a_flake_directory_is_the_dir_query_of_the_source_repository() {
+        let source = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source";
+        let repository = |dir: Option<&str>| {
+            parse_flake_dir(dir.map(str::to_owned))
+                .map(|dir| source_repository(source, dir.as_deref()))
+        };
+
+        assert_eq!(repository(None).unwrap(), source);
+        assert_eq!(repository(Some("")).unwrap(), source);
+        let in_directory = repository(Some("members/first")).unwrap();
+        assert_eq!(in_directory, format!("{source}?dir=members/first"));
+        let location = gradient_types::RepositoryLocation::of(&in_directory);
+        assert_eq!(
+            (location.clone_url, location.flake_dir),
+            (source, Some("members/first"))
+        );
+        for outside in [
+            "..", "../x", "/etc", "a/../..", "a//b", "a/", "a?dir=b", "a&b", "a#b",
+        ] {
+            assert!(
+                matches!(
+                    repository(Some(outside)),
+                    Err(BuildRequestRefusal::InvalidFlakeDirectory { .. })
+                ),
+                "{outside:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_source_nar_is_stored_under_its_mapped_path() {

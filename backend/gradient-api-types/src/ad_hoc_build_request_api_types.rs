@@ -37,6 +37,9 @@ pub struct DispatchRequest {
     /// See [`SourceFinalize::last_modified`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<i64>,
+    /// See [`SourceFinalize::dir`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, utoipa::ToSchema)]
@@ -91,6 +94,12 @@ pub struct SourceFinalize {
     /// source NAR, and nothing is uploaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_hash: Option<String>,
+    /// The directory of the flake inside the uploaded source, relative to its top, like `dir`
+    /// in a flake reference (`members/first`). `target` then names outputs of that flake, it is
+    /// evaluated with its own `flake.lock`, and its relative `path:` inputs are read from the
+    /// uploaded source. Without it the flake at the top of the source is evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
 }
 
 /// Whether the project holds the source NAR of a content hash.

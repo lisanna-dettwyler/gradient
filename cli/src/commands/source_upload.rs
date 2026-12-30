@@ -96,6 +96,7 @@ pub(crate) async fn start_via_nar(
         rev: checkout.rev.clone(),
         last_modified: checkout.last_modified,
         source_hash,
+        dir: params.dir.clone(),
     };
     let finalize_resent = std::sync::atomic::AtomicBool::new(false);
     let on_resend = |resend: &UploadResend| {
@@ -148,6 +149,15 @@ pub(crate) async fn start_via_nar(
                 ),
             )
         }
+        // A server from before flake directories refuses the field; building the flake at
+        // the top of the source instead would build something else under the same name.
+        Err(e) if params.dir.is_some() && is_unknown_flake_dir_refusal(&e) => out.err(
+            ExitKind::from(&e),
+            format!(
+                "The server does not take a flake directory yet (asked for '{}'): it builds outputs of the flake at the top of the repository only. Upgrade the server.",
+                params.dir.as_deref().unwrap_or_default()
+            ),
+        ),
         Err(e) => out.err(
             ExitKind::from(&e),
             upload_error_message(&e, nar_len, file_count, project),
@@ -256,6 +266,21 @@ fn is_unknown_checkout_fields_refusal(err: &ConnectorError) -> bool {
     )
 }
 
+fn is_unknown_flake_dir_refusal(err: &ConnectorError) -> bool {
+    matches!(
+        err,
+        ConnectorError::Api { status, message }
+            if status.as_u16() == 400
+                && message
+                    .split_once("Unknown fields")
+                    .is_some_and(|(_, fields)| {
+                        fields
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .any(|field| field == "dir")
+                    })
+    )
+}
+
 fn human_bytes(n: usize) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = n as f64;
@@ -311,6 +336,27 @@ fn upload_error_message(
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[test]
+    fn a_server_without_flake_directories_is_told_apart_by_its_refusal_of_the_field() {
+        let refusal = |message: &str| ConnectorError::Api {
+            status: StatusCode::BAD_REQUEST,
+            message: message.to_owned(),
+        };
+        assert!(is_unknown_flake_dir_refusal(&refusal("Unknown fields dir")));
+        assert!(is_unknown_flake_dir_refusal(&refusal(
+            "Unknown fields dir, last_modified, rev"
+        )));
+        assert!(!is_unknown_flake_dir_refusal(&refusal(
+            "Unknown fields directory"
+        )));
+        assert!(!is_unknown_flake_dir_refusal(&refusal(
+            "`dir` must name a directory inside the uploaded source"
+        )));
+        assert!(!is_unknown_checkout_fields_refusal(&refusal(
+            "Unknown fields dir"
+        )));
+    }
 
     #[test]
     fn human_bytes_scales() {

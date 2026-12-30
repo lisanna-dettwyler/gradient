@@ -28,6 +28,10 @@ pub(crate) enum BuildRequestRefusal {
     RefAndRevTogether,
     #[error("`rev` must be a 40-character hex hash")]
     InvalidRev,
+    #[error(
+        "`dir` must name a directory inside the uploaded source, like `members/first`: {reason}"
+    )]
+    InvalidFlakeDirectory { reason: String },
     #[error("Set `source.commit` to a 40-character hexadecimal hash")]
     InvalidCommitHash,
     #[error("Invalid repository URL: {reason}")]
@@ -104,6 +108,7 @@ impl Refusal for BuildRequestRefusal {
             | Self::NegativeFileSize { .. }
             | Self::RefAndRevTogether
             | Self::InvalidRev
+            | Self::InvalidFlakeDirectory { .. }
             | Self::InvalidCommitHash
             | Self::InvalidRepositoryUrl { .. }
             | Self::SshRepositoryNotAllowed

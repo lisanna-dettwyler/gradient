@@ -1087,6 +1087,7 @@ export interface DispatchRequest {
   source?: BaseCommitRequest | null;
   rev?: string | null;
   last_modified?: number | null;
+  dir?: string | null;
 }
 
 export interface DispatchResponse {
@@ -3168,6 +3169,7 @@ export interface SourceFinalize {
   rev?: string | null;
   last_modified?: number | null;
   source_hash?: string | null;
+  dir?: string | null;
 }
 
 export interface SourceLookupResponse {

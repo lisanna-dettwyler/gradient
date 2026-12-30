@@ -22133,6 +22133,11 @@ components:
           - 'null'
           format: int64
           description: See [`SourceFinalize::last_modified`].
+        dir:
+          type:
+          - string
+          - 'null'
+          description: See [`SourceFinalize::dir`].
       additionalProperties: false
     DispatchResponse:
       type: object
@@ -28405,6 +28410,15 @@ components:
             that source (`GET /build-requests/source/by-hash/{hash}` answered `present`). With no
             chunks staged under the upload id, the build request is then created from the recorded
             source NAR, and nothing is uploaded.
+        dir:
+          type:
+          - string
+          - 'null'
+          description: |-
+            The directory of the flake inside the uploaded source, relative to its top, like `dir`
+            in a flake reference (`members/first`). `target` then names outputs of that flake, it is
+            evaluated with its own `flake.lock`, and its relative `path:` inputs are read from the
+            uploaded source. Without it the flake at the top of the source is evaluated.
       additionalProperties: false
     SourceLookupResponse:
       type: object

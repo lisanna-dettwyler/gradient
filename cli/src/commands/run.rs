@@ -87,6 +87,7 @@ pub async fn handle_run(args: RunArgs, out: Output) {
         system: args.system.clone(),
         overrides: Vec::new(),
         run: Some(run_options(&args, wants_terminal)),
+        dir: None,
     };
     let (client, started) = submit_build_request(params, false, out).await;
     let mut interrupted = std::pin::pin!(crate::commands::interrupt::interrupted());

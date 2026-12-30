@@ -219,7 +219,7 @@ gradient account switch work
 
 | Command | Options | Description |
 |---|---|---|
-| `gradient build [TARGET]` | `--system <SYSTEM>`, `--background`, `--quiet`, `--no-link`, `--override-input <INPUT> <FLAKE>` | Submit a build request from the current git repository |
+| `gradient build [TARGET]` | `--dir <DIR>`, `--system <SYSTEM>`, `--background`, `--quiet`, `--no-link`, `--override-input <INPUT> <FLAKE>` | Submit a build request from the current git repository. `--dir`, or a directory in front of `#` in the target, names a flake in a directory of the repository |
 | `gradient run [TARGET]` | `--no-shell`, `--cpus <CPUS>`, `--memory <MB>`, `--network`, `--labels <LABELS>`, `--timeout <TIMEOUT>`, `--system <SYSTEM>`, `--attach <JOB_ID>`, `-L, --forward <[LOCAL:]PORT>` | Run the flake program on an exec worker and stream the program output to this terminal, see [Run a Program from the CLI](../exec/run.md) |
 | `gradient watch <EVALUATION>` | - | Show live build logs and status of an evaluation in a full-screen view. Print a status line like `gradient evaluation wait` and exit if there's no terminal or `--json`. |
 | `gradient logs <EVALUATION>` | `--exit-code` | Print complete logs for every build in an evaluation. `--exit-code` can exit with the evaluation result, like `gradient evaluation wait`. |

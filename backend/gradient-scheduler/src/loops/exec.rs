@@ -430,7 +430,8 @@ pub(crate) fn pending_exec_job(
 }
 
 fn store_root(path: &str) -> Option<String> {
-    let name = path.strip_prefix("/nix/store/")?.split('/').next()?;
+    // An uploaded source can name its flake directory: `/nix/store/<hash>-source?dir=<dir>`.
+    let name = path.strip_prefix("/nix/store/")?.split(['/', '?']).next()?;
     Some(format!("/nix/store/{name}"))
 }
 
@@ -445,6 +446,14 @@ mod tests {
             Some("/nix/store/aaaa-train")
         );
         assert_eq!(store_root("/bin/sh"), None);
+    }
+
+    #[test]
+    fn an_uploaded_source_with_a_flake_directory_requires_its_store_path() {
+        assert_eq!(
+            store_root("/nix/store/aaaa-source?dir=members/first").as_deref(),
+            Some("/nix/store/aaaa-source")
+        );
     }
 
     #[test]

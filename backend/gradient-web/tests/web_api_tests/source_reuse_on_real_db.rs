@@ -242,6 +242,76 @@ async fn a_build_request_of_a_source_the_project_holds_uploads_nothing() {
 }
 
 #[tokio::test]
+async fn a_build_request_names_the_flake_directory_in_its_repository() {
+    let instance = instance().await;
+    let hash = hash();
+    let repository_of = async |evaluation: EvaluationId| {
+        let evaluation = evaluation::Entity::find_by_id(evaluation)
+            .one(&instance.db.connection())
+            .await
+            .expect("the evaluation is read")
+            .expect("the evaluation exists");
+        (evaluation.repository, evaluation.wildcard)
+    };
+
+    // an upload for the flake in one directory
+    let first = format!("{hash}-first");
+    put_chunk(&instance, &first).await;
+    let uploaded = evaluation_of(
+        finalize(
+            &instance,
+            &first,
+            serde_json::json!({
+                "target": "packages.x86_64-linux.first-*",
+                "dir": "members/first",
+            }),
+        )
+        .await,
+    );
+    let store_path = lookup(&instance, &hash, "").await["store_path"]
+        .as_str()
+        .expect("the stored path")
+        .to_owned();
+    assert_eq!(
+        repository_of(uploaded).await,
+        (
+            format!("{store_path}?dir=members/first"),
+            "packages.x86_64-linux.first-*".to_owned()
+        )
+    );
+
+    // the same source is reused for another directory, and for the flake at the top
+    let reuse = async |upload: &str, dir: Option<&str>| {
+        let mut body = serde_json::json!({ "target": "x", "source_hash": hash });
+        if let Some(dir) = dir {
+            body["dir"] = dir.into();
+        }
+        finalize(&instance, &format!("{hash}-{upload}"), body).await
+    };
+    let second = evaluation_of(reuse("second", Some("members/second")).await);
+    let top = evaluation_of(reuse("top", None).await);
+    assert_eq!(
+        repository_of(second).await.0,
+        format!("{store_path}?dir=members/second")
+    );
+    assert_eq!(repository_of(top).await.0, store_path);
+
+    // a directory outside the source is refused before anything is queued
+    for (upload, outside) in [("up", "../outside"), ("abs", "/etc"), ("query", "a?dir=b")] {
+        reuse(upload, Some(outside))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+    let queued = evaluation::Entity::find()
+        .all(&instance.db.connection())
+        .await
+        .expect("the evaluations are read");
+    assert_eq!(queued.len(), 3);
+
+    instance.db.finish().await;
+}
+
+#[tokio::test]
 async fn a_record_whose_nar_is_gone_is_dropped_and_the_source_is_uploaded_again() {
     let instance = instance().await;
     let hash = hash();

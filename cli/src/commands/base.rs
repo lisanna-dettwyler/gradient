@@ -149,8 +149,16 @@ enum MainCommands {
     /// Submit a build request from the current git repository
     #[command(add = NOT_AVAILABLE_BECAUSE_COMMAND_USES_LOCAL_FILES)]
     Build {
-        /// Eval target attribute path (default: task's wildcard)
+        /// Eval target attribute path (default: task's wildcard). A flake in a directory of the
+        /// repository is named in front of `#`, like `nix build`: `members/first#name`,
+        /// `members/first#packages.x86_64-linux.name-*`.
         target: Option<String>,
+        /// Directory of the flake, relative to the top of the repository (default: the top).
+        /// The target names outputs of that flake. The whole repository is uploaded, the flake
+        /// is evaluated with its own flake.lock, and its relative `path:` inputs are read from
+        /// the upload.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<String>,
         /// Target system (default: project preference)
         #[arg(long)]
         system: Option<String>,
@@ -620,6 +628,7 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
 
         MainCommands::Build {
             target,
+            dir,
             system,
             background,
             quiet,
@@ -633,6 +642,7 @@ async fn run_cli(cli: Cli) -> std::io::Result<()> {
                 system,
                 overrides,
                 run: None,
+                dir,
             };
             build::handle_build(params, background, quiet, no_link, out).await
         }

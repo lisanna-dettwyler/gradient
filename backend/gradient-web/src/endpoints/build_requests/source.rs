@@ -119,6 +119,7 @@ pub async fn post_source(
                 source: None,
                 rev: None,
                 last_modified: None,
+                dir: None,
                 session: None,
             },
         )
@@ -565,6 +566,7 @@ pub async fn source_finalize(
             source: body.source,
             rev: body.rev,
             last_modified: body.last_modified,
+            dir: body.dir,
             session: None,
         },
     )
@@ -652,6 +654,7 @@ async fn finalize_from_recorded_source(
             source: body.source,
             rev: body.rev,
             last_modified: body.last_modified,
+            dir: body.dir,
             session: None,
         },
     )

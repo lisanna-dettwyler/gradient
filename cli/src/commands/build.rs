@@ -23,6 +23,8 @@ pub(crate) struct BuildParams {
     pub system: Option<String>,
     pub overrides: Vec<(String, String)>,
     pub run: Option<RunOptions>,
+    /// The directory of the flake in the repository (`--dir`), relative to its top.
+    pub dir: Option<String>,
 }
 
 pub async fn handle_build(
@@ -120,7 +122,30 @@ pub(crate) async fn submit_build_request(
         out.err(ExitKind::Api, "Bare repositories are not supported.");
     });
 
-    if params.run.is_some() && !attr_spec::has_flake_nix(&workdir) {
+    // The flake can live in a directory of the repository: `--dir members/first`, or the
+    // directory in front of `#` (`members/first#name`). The whole repository is uploaded
+    // either way, so the flake's relative `path:` inputs are in the source.
+    let (target, flake_dir) =
+        split_flake_dir(params.target.take().as_deref(), params.dir.as_deref())
+            .unwrap_or_else(|message| out.err(ExitKind::Usage, message));
+    params.target = target;
+    params.dir = flake_dir;
+    let flake_root = match &params.dir {
+        Some(dir) => workdir.join(dir),
+        None => workdir.clone(),
+    };
+    if !flake_root.is_dir() {
+        out.err(
+            ExitKind::Usage,
+            format!(
+                "The repository has no directory '{}'. The flake directory is relative to the top of the repository ({}).",
+                params.dir.as_deref().unwrap_or_default(),
+                workdir.display()
+            ),
+        );
+    }
+
+    if params.run.is_some() && !attr_spec::has_flake_nix(&flake_root) {
         out.err(
             ExitKind::Usage,
             "This repository has no flake.nix, so it has no apps to run. Run gradient build to build legacyPackages.<system>.<name> from default.nix or hydraJobs.<system>.<name> from release.nix.",
@@ -134,7 +159,7 @@ pub(crate) async fn submit_build_request(
             .unwrap_or_else(attr_spec::default_nix_system);
         let category = match params.run {
             Some(_) => "apps",
-            None => attr_spec::flake_output_category(&workdir),
+            None => attr_spec::flake_output_category(&flake_root),
         };
         let normalized = normalize_target(&raw, &system, category);
         if !quiet && normalized != raw {
@@ -142,6 +167,9 @@ pub(crate) async fn submit_build_request(
         }
         normalized
     });
+    if let (Some(dir), false) = (&params.dir, quiet) {
+        out.progress(format!("Flake directory: {dir}"));
+    }
 
     let index = repo.index().unwrap_or_else(|e| {
         out.err(ExitKind::Api, format!("Failed to read git index: {}", e));
@@ -351,6 +379,88 @@ fn normalize_installable(pat: &str, system: &str, category: &str) -> String {
     }
 }
 
+/// Splits the flake directory off the target. The directory comes from `--dir` or from the
+/// reference in front of `#` (`members/first#name`, `./members/first#name`); `.#name` and
+/// `#name` name the flake that `--dir` selects, or the one at the top of the repository.
+/// Returns the target with every reference reduced to `.#attr` and the directory, relative to
+/// the top of the repository. One build request reads one flake, so two directories in one
+/// target are refused.
+pub(crate) fn split_flake_dir(
+    target: Option<&str>,
+    flag: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let mut dir = flag.map(normalize_flake_dir).transpose()?.flatten();
+    let mut named: Option<String> = None;
+    let mut at_top = false;
+    let Some(target) = target else {
+        return Ok((None, dir));
+    };
+    let mut parts = Vec::new();
+    for pattern in target.split(',').map(str::trim) {
+        let (excl, body) = pattern
+            .strip_prefix('!')
+            .map(|rest| ("!", rest))
+            .unwrap_or(("", pattern));
+        let Some((reference, attr)) = body.split_once('#') else {
+            parts.push(pattern.to_owned());
+            continue;
+        };
+        match normalize_flake_dir(reference)? {
+            None => at_top = true,
+            Some(this) => match &named {
+                Some(other) if *other != this => {
+                    return Err(format!(
+                        "One build request builds outputs of one flake, but the target names the directories '{other}' and '{this}'. Run gradient build once per directory."
+                    ));
+                }
+                _ => named = Some(this),
+            },
+        }
+        parts.push(format!("{excl}.#{attr}"));
+    }
+    if let Some(named) = named {
+        match &dir {
+            Some(flag) if *flag != named => {
+                return Err(format!(
+                    "--dir names the directory '{flag}', but the target names '{named}'."
+                ));
+            }
+            Some(_) => {}
+            None if at_top => {
+                return Err(format!(
+                    "One build request builds outputs of one flake, but the target names the top of the repository and the directory '{named}'. Run gradient build once per flake."
+                ));
+            }
+            None => dir = Some(named),
+        }
+    }
+    Ok((Some(parts.join(",")), dir))
+}
+
+/// A flake directory as the server takes it: relative to the top of the repository, without
+/// `./` in front or `/` behind, every part a plain name. `.` and the empty reference are the
+/// top itself.
+fn normalize_flake_dir(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    let dir = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let dir = dir.trim_end_matches('/');
+    if matches!(dir, "" | ".") {
+        return Ok(None);
+    }
+    let plain = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    match dir.split('/').all(plain) {
+        true => Ok(Some(dir.to_owned())),
+        false => Err(format!(
+            "'{raw}' is not a flake directory of this repository. Name a directory relative to the top of the repository, like members/first; the source is always the uploaded repository."
+        )),
+    }
+}
+
 const REMOTE_OVERRIDE_SCHEMES: &[&str] = &[
     "github:",
     "gitlab:",
@@ -525,8 +635,8 @@ mod tests {
     use super::{
         Checkout, GitIndexPathUploadCheckResult, TrackedFile, classify_tracked_path,
         failure_message, find_remote_commit_and_url, head_checkout, is_accepted_remote_url,
-        normalize_installable, normalize_target, result_link_name, strip_url_credentials,
-        warn_filtered_files,
+        normalize_installable, normalize_target, result_link_name, split_flake_dir,
+        strip_url_credentials, warn_filtered_files,
     };
     use connector::api::EvaluationStatus;
     use std::os::unix::fs::symlink;
@@ -899,6 +1009,99 @@ mod tests {
             normalize_target(".#uxc,.#cli", "x86_64-linux", "packages"),
             "packages.x86_64-linux.uxc,packages.x86_64-linux.cli"
         );
+    }
+
+    #[test]
+    fn the_flake_directory_comes_from_the_flag_or_from_the_reference() {
+        let split = |target: &str, flag: Option<&str>| {
+            split_flake_dir(Some(target), flag).map(|(target, dir)| (target.unwrap(), dir))
+        };
+        let in_first = |target: &str| Ok((target.to_owned(), Some("members/first".to_owned())));
+
+        // A target without a directory is sent as before.
+        for target in [".#name", "#name", "packages.x86_64-linux.*", "!.#name,*"] {
+            assert_eq!(split(target, None), Ok((expected_top(target), None)));
+        }
+        assert_eq!(split_flake_dir(None, None), Ok((None, None)));
+        // The directory in front of `#`, in the forms a shell completes it to.
+        for reference in ["members/first", "./members/first", "members/first/"] {
+            assert_eq!(
+                split(&format!("{reference}#name"), None),
+                in_first(".#name")
+            );
+        }
+        assert_eq!(
+            split("members/first#packages.x86_64-linux.name-*", None),
+            in_first(".#packages.x86_64-linux.name-*")
+        );
+        assert_eq!(
+            split("members/first#a,!members/first#b", None),
+            in_first(".#a,!.#b")
+        );
+        // The flag, with targets that name no directory of their own.
+        assert_eq!(
+            split("packages.x86_64-linux.name-*", Some("members/first")),
+            in_first("packages.x86_64-linux.name-*")
+        );
+        assert_eq!(
+            split(".#a,#b", Some("./members/first/")),
+            in_first(".#a,.#b")
+        );
+        assert_eq!(
+            split("members/first#a", Some("members/first")),
+            in_first(".#a")
+        );
+        assert_eq!(split(".#a", Some(".")), Ok((".#a".to_owned(), None)));
+        assert_eq!(
+            split_flake_dir(None, Some("members/first")),
+            Ok((None, Some("members/first".to_owned())))
+        );
+    }
+
+    fn expected_top(target: &str) -> String {
+        target
+            .split(',')
+            .map(|pattern| match pattern.split_once('#') {
+                Some((before, attr)) => {
+                    format!("{}.#{attr}", if before.starts_with('!') { "!" } else { "" })
+                }
+                None => pattern.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn a_target_in_a_flake_directory_qualifies_like_one_at_the_top() {
+        let (target, dir) =
+            split_flake_dir(Some("members/first#name-*,!members/first#name-slow"), None).unwrap();
+
+        assert_eq!(dir.as_deref(), Some("members/first"));
+        assert_eq!(
+            normalize_target(&target.unwrap(), "x86_64-linux", "packages"),
+            "packages.x86_64-linux.name-*,!packages.x86_64-linux.name-slow"
+        );
+    }
+
+    #[test]
+    fn two_flakes_or_a_directory_outside_the_repository_are_refused() {
+        for (target, flag) in [
+            ("members/first#a,members/second#b", None),
+            (".#a,members/first#b", None),
+            ("members/first#a", Some("members/second")),
+            ("../outside#a", None),
+            ("/abs/dir#a", None),
+            ("members/../..#a", None),
+            ("github:owner/repo#a", None),
+            ("members//first#a", None),
+            (".#a", Some("../outside")),
+            (".#a", Some("members/first?x=1")),
+        ] {
+            assert!(
+                split_flake_dir(Some(target), flag).is_err(),
+                "{target} {flag:?}"
+            );
+        }
     }
 
     #[test]

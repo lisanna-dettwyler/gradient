@@ -430,6 +430,213 @@ mod tests {
         }
     }
 
+    /// A stand-in for the worker's lock check: a relative `path` input may climb out of the
+    /// flake's directory only as far as the top of the source.
+    fn relative_path_nodes_stay_in_the_source(
+        lock_file: &serde_json::Value,
+        flake_dir: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let depth = flake_dir.map_or(0, |dir| dir.split('/').count());
+        let leaving = lock_file["nodes"]
+            .as_object()
+            .into_iter()
+            .flat_map(|nodes| nodes.values())
+            .filter(|node| node["locked"]["type"] == "path")
+            .filter_map(|node| node["locked"]["path"].as_str())
+            .find(|path| {
+                path.starts_with('/')
+                    || path.split('/').filter(|part| *part == "..").count() > depth
+            });
+        match leaving {
+            Some(path) => Err(format!("path input {path} leaves the source")),
+            None => Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_flake_in_a_directory_of_a_stored_source_is_evaluated_with_its_own_lock_and_relative_input()
+    {
+        use std::sync::{Arc, Mutex};
+
+        const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+        let dir = std::env::temp_dir().join(format!("gradient-eval-member-{}", std::process::id()));
+        let source_url = |name: &str| format!("https://example.invalid/{name}.tar.gz");
+        // Two versions of one pinned input: the top flake locks the old one, the member flake
+        // the new one.
+        let add_pinned = |version: &str| {
+            let pinned = dir.join(version);
+            std::fs::create_dir_all(&pinned).unwrap();
+            std::fs::write(pinned.join("version"), version).unwrap();
+            let hash = nix_output(&["hash", "path"], &pinned);
+            let path = nix_output(&["store", "add-path", "--name", "source"], &pinned);
+            (path, hash)
+        };
+        let (old, new) = (add_pinned("old"), add_pinned("new"));
+        let node = |name: &str, hash: &str| {
+            serde_json::json!({
+                "flake": false,
+                "locked": {
+                    "lastModified": 1, "narHash": hash, "type": "tarball", "url": source_url(name),
+                },
+                "original": { "type": "tarball", "url": source_url(name) },
+            })
+        };
+        let package = r#"name: derivation {
+            inherit name; system = "x86_64-linux"; builder = "/bin/sh";
+            args = [ "-c" "echo ${name} > $out" ];
+          }"#;
+        let source = dir.join("source");
+        std::fs::create_dir_all(source.join("member")).unwrap();
+        std::fs::write(
+            source.join("flake.nix"),
+            format!(
+                r#"{{
+                  inputs.pinned = {{ url = "{}"; flake = false; }};
+                  outputs = {{ self, pinned }}: {{
+                    lib.marker = "top";
+                    packages.x86_64-linux.top-only = ({package}) "top-only";
+                  }};
+                }}"#,
+                source_url("old")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("flake.lock"),
+            serde_json::json!({
+                "nodes": {
+                    "pinned": node("old", &old.1),
+                    "root": { "inputs": { "pinned": "pinned" } },
+                },
+                "root": "root",
+                "version": 7,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("member/flake.nix"),
+            format!(
+                r#"{{
+                  inputs.top.url = "path:../";
+                  inputs.pinned = {{ url = "{}"; flake = false; }};
+                  outputs = {{ self, top, pinned }}: let
+                    package = name: ({package}) (builtins.concatStringsSep "-" [
+                      name
+                      top.lib.marker
+                      (builtins.readFile "${{pinned}}/version")
+                      (builtins.substring 0 7 (self.rev or "unset"))
+                      (toString (self.lastModified or 0))
+                    ]);
+                  in {{
+                    packages.x86_64-linux.member-one = package "member-one";
+                    packages.x86_64-linux.member-two = package "member-two";
+                    packages.x86_64-linux.other = package "other";
+                  }};
+                }}"#,
+                source_url("new")
+            ),
+        )
+        .unwrap();
+
+        let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let hook = |requests: Arc<Mutex<Vec<serde_json::Value>>>| -> FetchHook {
+            let sources = [
+                (source_url("old"), old.clone()),
+                (source_url("new"), new.clone()),
+            ];
+            Box::new(move |request| {
+                let request: serde_json::Value = serde_json::from_str(request).unwrap();
+                let mut attrs = request["args"].clone();
+                requests.lock().unwrap().push(attrs.clone());
+                let (_, (path, hash)) = sources
+                    .iter()
+                    .find(|(url, _)| attrs["url"] == url.as_str())
+                    .ok_or_else(|| format!("unexpected fetch {request}"))?;
+                attrs["narHash"] = hash.as_str().into();
+                attrs["lastModified"] = 1.into();
+                Ok(serde_json::json!({ "storePath": path, "attrs": attrs }).to_string())
+            })
+        };
+        let evaluator = |requests: &Arc<Mutex<Vec<serde_json::Value>>>| {
+            NixEvaluator::new(
+                EvalMode::PureEvalOn,
+                None,
+                Some(hook(requests.clone())),
+                Some(relative_path_nodes_stay_in_the_source),
+            )
+            .unwrap()
+        };
+
+        // The member flake's lock, as `nix flake lock` writes it in a checkout: the relative
+        // input has a path and no hash, and the top flake's own inputs are nodes of this lock.
+        std::fs::write(
+            source.join("member/flake.lock"),
+            serde_json::json!({
+                "nodes": {
+                    "pinned": node("new", &new.1),
+                    "pinned_2": node("old", &old.1),
+                    "root": { "inputs": { "pinned": "pinned", "top": "top" } },
+                    "top": {
+                        "inputs": { "pinned": "pinned_2" },
+                        "locked": { "path": "../", "type": "path" },
+                        "original": { "path": "../", "type": "path" },
+                        "parent": [],
+                    },
+                },
+                "root": "root",
+                "version": 7,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stored = nix_output(&["store", "add-path", "--name", "source"], &source);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The reference the worker evaluates for an uploaded source with a flake directory.
+        let checkout = format!("path:{stored}?rev={REV}&lastModified=1700000000");
+        let evaluator = evaluator(&requests);
+        let member = evaluator
+            .walker(&format!("{checkout}&dir=member"), &[])
+            .unwrap();
+        let (mut attrs, errors) = member
+            .discover(&["packages.x86_64-linux.member-*".to_owned()], None)
+            .unwrap();
+        attrs.sort();
+        let one = member
+            .resolve("packages.x86_64-linux.member-one", None)
+            .unwrap();
+        let top = evaluator.walker(&checkout, &[]).unwrap();
+        let (top_attrs, _) = top
+            .discover(&["packages.x86_64-linux.*".to_owned()], None)
+            .unwrap();
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            attrs,
+            vec![
+                "packages.x86_64-linux.member-one",
+                "packages.x86_64-linux.member-two"
+            ]
+        );
+        assert_eq!(top_attrs, vec!["packages.x86_64-linux.top-only"]);
+        // The relative input is the top flake of the same source, the pinned input is the one
+        // of the member's own lock, and the checkout's commit and time reach the member flake.
+        assert!(
+            one.drv_path
+                .ends_with("-member-one-top-new-0123456-1700000000.drv"),
+            "{}",
+            one.drv_path
+        );
+        // A fetch of the evaluation, when the store does not hold the input yet, is the locked
+        // input of the member's lock: nothing is fetched unlocked, nothing from the top flake's
+        // lock, and the source is not fetched again for the relative input.
+        for request in requests.lock().unwrap().iter() {
+            assert_eq!(request["url"], source_url("new").as_str(), "{request}");
+            assert_eq!(request["narHash"], new.1.as_str(), "{request}");
+        }
+    }
+
     #[test]
     fn an_exec_app_takes_sops_files_of_its_own_flake_only() {
         let dir = std::env::temp_dir().join(format!("gradient-eval-sops-{}", std::process::id()));

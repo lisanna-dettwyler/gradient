@@ -766,6 +766,10 @@ pub(crate) fn flake_job_for_eval_source(
     use gradient_wire::types::FlakeSource;
 
     if repository.starts_with("/nix/store/") {
+        // An uploaded source names the flake's directory like a repository does:
+        // `/nix/store/<hash>-source?dir=<directory>`.
+        let location = gradient_types::RepositoryLocation::of(repository);
+        let store_path = location.clone_url;
         let steps = if split_fetch {
             vec![FlakeStep::FetchFlake]
         } else {
@@ -778,7 +782,7 @@ pub(crate) fn flake_job_for_eval_source(
         let job = FlakeJob {
             steps,
             source: FlakeSource::Cached {
-                store_path: repository.to_owned(),
+                store_path: store_path.to_owned(),
                 commit: (!commit_sha.bytes().all(|b| b == b'0')).then_some(commit_sha),
                 last_modified: source_last_modified,
             },
@@ -786,14 +790,14 @@ pub(crate) fn flake_job_for_eval_source(
             timeout_secs: None,
             input_overrides,
             input_update,
-            flake_dir: None,
+            flake_dir: location.flake_dir.map(str::to_owned),
             run_overrides: None,
             nix_evaluation_fetch_url_access: Default::default(),
             nix_channels: None,
             hide_other_evaluations: false,
         };
         let required = vec![RequiredPath {
-            path: repository.to_owned(),
+            path: store_path.to_owned(),
             cache_info: None,
         }];
 
@@ -1013,6 +1017,40 @@ mod eval_source_tests {
         assert!(matches!(job.source, FlakeSource::Repository { .. }));
         assert!(job.steps.contains(&FlakeStep::FetchFlake));
         assert!(required.is_empty());
+    }
+
+    #[test]
+    fn an_uploaded_source_with_a_dir_query_splits_into_store_path_and_flake_directory() {
+        let source = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source";
+        let job_of = |repository: &str| {
+            flake_job_for_eval_source(
+                repository,
+                "0".repeat(40),
+                Some(1_700_000_000),
+                vec!["packages.*.*".into()],
+                false,
+                vec![],
+                None,
+            )
+        };
+
+        let (in_directory, required) = job_of(&format!("{source}?dir=members/first"));
+        let (at_root, required_at_root) = job_of(source);
+
+        let cached = FlakeSource::Cached {
+            store_path: source.into(),
+            commit: None,
+            last_modified: Some(1_700_000_000),
+        };
+        assert_eq!(in_directory.source, cached);
+        assert_eq!(in_directory.flake_dir.as_deref(), Some("members/first"));
+        assert_eq!(at_root.source, cached);
+        assert_eq!(at_root.flake_dir, None);
+        // The worker is sent the source's store path, never the query.
+        for required in [required, required_at_root] {
+            let paths: Vec<&str> = required.iter().map(|r| r.path.as_str()).collect();
+            assert_eq!(paths, vec![source]);
+        }
     }
 
     #[test]
